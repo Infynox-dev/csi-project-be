@@ -20,18 +20,33 @@ async def seed_events():
     
     async with async_session() as session:
         print("Starting event seeding...")
-        
-        # Step 1: Delete existing data (in correct order due to foreign keys)
-        print("Deleting existing participations...")
-        await session.execute(text("DELETE FROM individual_event_participation"))
-        await session.execute(text("DELETE FROM group_event_participation"))
-        
-        print("Deleting existing events...")
-        await session.execute(text("DELETE FROM individual_event"))
-        await session.execute(text("DELETE FROM group_event"))
-        
-        print("Deleting existing categories...")
-        await session.execute(text("DELETE FROM event_category"))
+        season_id = (
+            await session.execute(text("SELECT id FROM kalamela_season WHERE status = 'active'"))
+        ).scalar()
+        if not season_id:
+            raise SystemExit("No active Kalamela season. Run migrations first.")
+
+        # Step 1: Replace events on the active season only. Categories stay shared.
+        print("Deleting active-season participations and events...")
+        await session.execute(text("""
+            DELETE FROM individual_event_score_card
+            WHERE event_participation_id IN (
+                SELECT id FROM individual_event_participation
+                WHERE individual_event_id IN (SELECT id FROM individual_event WHERE season_id = :sid)
+            )
+        """), {"sid": season_id})
+        await session.execute(text("DELETE FROM group_event_score_card WHERE season_id = :sid"), {"sid": season_id})
+        await session.execute(text("""
+            DELETE FROM individual_event_participation
+            WHERE individual_event_id IN (SELECT id FROM individual_event WHERE season_id = :sid)
+        """), {"sid": season_id})
+        await session.execute(text("""
+            DELETE FROM group_event_participation
+            WHERE group_event_id IN (SELECT id FROM group_event WHERE season_id = :sid)
+        """), {"sid": season_id})
+        await session.execute(text("DELETE FROM event_schedule WHERE season_id = :sid"), {"sid": season_id})
+        await session.execute(text("DELETE FROM individual_event WHERE season_id = :sid"), {"sid": season_id})
+        await session.execute(text("DELETE FROM group_event WHERE season_id = :sid"), {"sid": season_id})
         
         await session.commit()
         print("Existing data deleted.")
@@ -51,6 +66,7 @@ async def seed_events():
             (:name2, :desc2, NOW(), NOW()),
             (:name3, :desc3, NOW(), NOW()),
             (:name4, :desc4, NOW(), NOW())
+            ON CONFLICT (name) DO NOTHING
         """), {
             "name1": categories[0][0], "desc1": categories[0][1],
             "name2": categories[1][0], "desc2": categories[1][1],
@@ -118,14 +134,15 @@ async def seed_events():
         
         for name, cat_id, is_mandatory, gender, seniority in individual_events:
             await session.execute(text("""
-                INSERT INTO individual_event (name, category_id, is_mandatory, is_active, gender_restriction, seniority_restriction, description, created_on)
-                VALUES (:name, :cat_id, :is_mandatory, true, :gender, :seniority, NULL, NOW())
+                INSERT INTO individual_event (name, category_id, is_mandatory, is_active, gender_restriction, seniority_restriction, description, created_on, season_id)
+                VALUES (:name, :cat_id, :is_mandatory, true, :gender, :seniority, NULL, NOW(), :season_id)
             """), {
                 "name": name, 
                 "cat_id": cat_id, 
                 "is_mandatory": is_mandatory,
                 "gender": gender,
-                "seniority": seniority
+                "seniority": seniority,
+                "season_id": season_id,
             })
         
         await session.commit()
@@ -153,8 +170,8 @@ async def seed_events():
         for name, cat_id, is_mandatory, gender, seniority, min_limit, max_limit, per_unit in group_events:
             await session.execute(text("""
                 INSERT INTO group_event (name, category_id, is_mandatory, is_active, gender_restriction, seniority_restriction, 
-                                        min_allowed_limit, max_allowed_limit, per_unit_allowed_limit, description, created_on)
-                VALUES (:name, :cat_id, :is_mandatory, true, :gender, :seniority, :min_limit, :max_limit, :per_unit, NULL, NOW())
+                                        min_allowed_limit, max_allowed_limit, per_unit_allowed_limit, description, created_on, season_id)
+                VALUES (:name, :cat_id, :is_mandatory, true, :gender, :seniority, :min_limit, :max_limit, :per_unit, NULL, NOW(), :season_id)
             """), {
                 "name": name, 
                 "cat_id": cat_id, 
@@ -163,7 +180,8 @@ async def seed_events():
                 "seniority": seniority,
                 "min_limit": min_limit,
                 "max_limit": max_limit,
-                "per_unit": per_unit
+                "per_unit": per_unit,
+                "season_id": season_id,
             })
         
         await session.commit()

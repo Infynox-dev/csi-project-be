@@ -7,7 +7,7 @@ import re
 
 from app.common.datetime_utils import now_ist
 
-from sqlalchemy import select, func, and_, or_
+from sqlalchemy import delete, select, func, update, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from fastapi import HTTPException, status, UploadFile
@@ -29,52 +29,69 @@ from app.kalamela.models import (
     PaymentStatus,
     AppealStatus,
     KalamelaRules,
+    KalamelaSeason,
     EventSchedule,
     ScheduleStatus,
     EventType,
+    RegistrationFee,
 )
 from app.kalamela import schemas as kala_schema
+from app.kalamela.season import (
+    MissingSeasonRules,
+    age_restrictions_from_rules,
+    current_season,
+    entry_fields,
+    fee_amounts_from_rules,
+    open_season_block_reason,
+    plan_copy,
+    use_live_names,
+    missing_rules_http,
+)
 from app.common.storage import save_upload_file
+from app.units.registration_cycle_service import (
+    get_current_registration_year,
+    members_in_current_season,
+    require_unit_in_current_season,
+)
 
 
 # =============================================================================
 # Rules Management - Database-driven configuration
 # =============================================================================
 
-# Cache for rules to avoid repeated DB queries
-_rules_cache: Dict[str, Any] = {}
-_rules_cache_timestamp: Optional[datetime] = None
+# Cache for rules, keyed by season id, to avoid repeated DB queries
+_rules_cache: Dict[int, Dict[str, str]] = {}
+_rules_cache_timestamp: Dict[int, datetime] = {}
 RULES_CACHE_TTL = timedelta(minutes=5)  # Cache TTL of 5 minutes
 
 
 async def get_kalamela_rules(db: AsyncSession, force_refresh: bool = False) -> Dict[str, str]:
     """
-    Fetch all active Kalamela rules from database.
-    
+    Fetch active rules for the resolved season.
+
     Uses caching to avoid repeated DB queries. Cache expires after 5 minutes.
-    
-    Returns:
-        Dict with rule_key as key and rule_value as value
     """
-    global _rules_cache, _rules_cache_timestamp
-    
-    # Check if cache is valid
-    if (not force_refresh 
-        and _rules_cache 
-        and _rules_cache_timestamp 
-        and now_ist() - _rules_cache_timestamp < RULES_CACHE_TTL):
-        return _rules_cache
-    
-    # Fetch from database
-    stmt = select(KalamelaRules).where(KalamelaRules.is_active == True)
+    season = current_season()
+    cached = _rules_cache.get(season.id)
+    cached_at = _rules_cache_timestamp.get(season.id)
+    if (
+        not force_refresh
+        and cached is not None
+        and cached_at
+        and now_ist() - cached_at < RULES_CACHE_TTL
+    ):
+        return cached
+
+    stmt = select(KalamelaRules).where(
+        KalamelaRules.is_active == True,
+        KalamelaRules.season_id == season.id,
+    )
     result = await db.execute(stmt)
     rules = result.scalars().all()
-    
-    # Build cache
-    _rules_cache = {rule.rule_key: rule.rule_value for rule in rules}
-    _rules_cache_timestamp = now_ist()
-    
-    return _rules_cache
+    data = {rule.rule_key: rule.rule_value for rule in rules}
+    _rules_cache[season.id] = data
+    _rules_cache_timestamp[season.id] = now_ist()
+    return data
 
 
 async def get_rule_value(db: AsyncSession, rule_key: str, default: Any = None) -> Any:
@@ -101,13 +118,10 @@ async def get_age_restrictions(db: AsyncSession) -> Dict[str, date]:
         Dict with keys: senior_dob_start, senior_dob_end, junior_dob_start, junior_dob_end
     """
     rules = await get_kalamela_rules(db)
-    
-    return {
-        "senior_dob_start": date.fromisoformat(rules.get("senior_dob_start", "1991-01-11")),
-        "senior_dob_end": date.fromisoformat(rules.get("senior_dob_end", "2005-01-10")),
-        "junior_dob_start": date.fromisoformat(rules.get("junior_dob_start", "2005-01-11")),
-        "junior_dob_end": date.fromisoformat(rules.get("junior_dob_end", "2011-06-30")),
-    }
+    try:
+        return age_restrictions_from_rules(rules)
+    except MissingSeasonRules as exc:
+        raise missing_rules_http(exc) from exc
 
 
 async def get_participation_limits(db: AsyncSession) -> Dict[str, int]:
@@ -136,12 +150,18 @@ async def get_fee_config(db: AsyncSession) -> Dict[str, int]:
         Dict with keys: individual_event_fee, group_event_fee, appeal_fee
     """
     rules = await get_kalamela_rules(db)
-    
-    return {
-        "individual_event_fee": int(rules.get("individual_event_fee", "50")),
-        "group_event_fee": int(rules.get("group_event_fee", "100")),
-        "appeal_fee": int(rules.get("appeal_fee", "1000")),
-    }
+    try:
+        return fee_amounts_from_rules(rules)
+    except MissingSeasonRules as exc:
+        raise missing_rules_http(exc) from exc
+
+
+async def get_appeal_fee(db: AsyncSession) -> int:
+    """Appeal fee from the season rules. Missing rules are an error."""
+    rules = await get_kalamela_rules(db)
+    if rules.get("appeal_fee") in (None, ""):
+        raise missing_rules_http(MissingSeasonRules(["appeal_fee"]))
+    return int(rules["appeal_fee"])
 
 
 def get_participation_category_from_dob(
@@ -171,23 +191,19 @@ def get_participation_category_from_dob(
 
 def invalidate_rules_cache():
     """Invalidate the rules cache to force a refresh on next access."""
-    global _rules_cache, _rules_cache_timestamp
-    _rules_cache = {}
-    _rules_cache_timestamp = None
+    _rules_cache.clear()
+    _rules_cache_timestamp.clear()
 
 
-# Legacy constants - kept for backward compatibility but should use DB rules
-# These are fallback defaults if DB is not available
-INDIVIDUAL_FEE = 50
-GROUP_FEE = 100
-APPEAL_FEE = 1000
-
-# Legacy age range definitions - kept for backward compatibility
-# These are fallback defaults if DB is not available
-JUNIOR_DOB_START = date(2005, 1, 11)
-JUNIOR_DOB_END = date(2011, 6, 30)
-SENIOR_DOB_START = date(1991, 1, 11)
-SENIOR_DOB_END = date(2005, 1, 10)
+def member_snapshot(member: UnitMembers) -> Dict[str, Optional[str]]:
+    user = member.registered_user
+    unit = user.unit_name if user else None
+    district = unit.district if unit else None
+    return {
+        "participant_name": member.name,
+        "unit_name": unit.name if unit else None,
+        "district_name": district.name if district else None,
+    }
 
 
 # =============================================================================
@@ -441,9 +457,11 @@ async def individual_event_members_data(
     - Age/DOB (from event.seniority_restriction column) - using DB rules
     - Not excluded
     - Not already registered for this event
+    - Unit completed the current youth registration season
     """
     # Get age restrictions from database
     age_restrictions = await get_age_restrictions(db)
+    current_year = await get_current_registration_year(db)
     
     # Get excluded members
     stmt_excluded = select(KalamelaExcludeMembers.members_id)
@@ -468,7 +486,8 @@ async def individual_event_members_data(
     ).join(
         UnitName, CustomUser.unit_name_id == UnitName.id
     ).where(
-        UnitName.clergy_district_id == district_id
+        UnitName.clergy_district_id == district_id,
+        members_in_current_season(current_year),
     )
     
     # Filter by unit if provided
@@ -527,9 +546,11 @@ async def group_event_members_data(
     - Age/DOB (from event.seniority_restriction column) - using DB rules
     - Not excluded
     - Not already registered for this event
+    - Unit completed the current youth registration season
     """
     # Get age restrictions from database
     age_restrictions = await get_age_restrictions(db)
+    current_year = await get_current_registration_year(db)
     
     # Get excluded members
     stmt_excluded = select(KalamelaExcludeMembers.members_id)
@@ -554,7 +575,8 @@ async def group_event_members_data(
     ).join(
         UnitName, CustomUser.unit_name_id == UnitName.id
     ).where(
-        UnitName.clergy_district_id == district_id
+        UnitName.clergy_district_id == district_id,
+        members_in_current_season(current_year),
     )
     
     if unit_id:
@@ -609,13 +631,19 @@ async def generate_individual_chest_number(
     - If not, generate based on seniority: 100-199 for junior, 200-299 for senior
     - Increment from last chest number
     """
-    # Check if participant already has a chest number from any event
-    stmt = select(IndividualEventParticipation.chest_number).where(
-        and_(
+    season_id = current_season().id
+    # Reuse this member's chest number only within the same season.
+    stmt = (
+        select(IndividualEventParticipation.chest_number)
+        .join(IndividualEvent, IndividualEventParticipation.individual_event_id == IndividualEvent.id)
+        .where(
+            IndividualEvent.season_id == season_id,
             IndividualEventParticipation.participant_id == participant.id,
-            IndividualEventParticipation.chest_number.isnot(None)
+            IndividualEventParticipation.chest_number.isnot(None),
         )
-    ).order_by(IndividualEventParticipation.created_on).limit(1)
+        .order_by(IndividualEventParticipation.created_on)
+        .limit(1)
+    )
     result = await db.execute(stmt)
     existing_chest = result.scalar_one_or_none()
     
@@ -630,12 +658,17 @@ async def generate_individual_chest_number(
     else:
         base_number = 100
     
-    # Get last chest number
-    stmt = select(IndividualEventParticipation.chest_number).where(
-        IndividualEventParticipation.chest_number.isnot(None)
-    ).order_by(
-        IndividualEventParticipation.chest_number.desc()
-    ).limit(1)
+    # Continue from the highest chest number in this season.
+    stmt = (
+        select(IndividualEventParticipation.chest_number)
+        .join(IndividualEvent, IndividualEventParticipation.individual_event_id == IndividualEvent.id)
+        .where(
+            IndividualEvent.season_id == season_id,
+            IndividualEventParticipation.chest_number.isnot(None),
+        )
+        .order_by(IndividualEventParticipation.chest_number.desc())
+        .limit(1)
+    )
     result = await db.execute(stmt)
     last_chest = result.scalar_one_or_none()
     
@@ -724,6 +757,8 @@ async def add_individual_participant(
     # Get member
     stmt = select(UnitMembers).where(UnitMembers.id == data.participant_id).options(
         selectinload(UnitMembers.registered_user)
+        .selectinload(CustomUser.unit_name)
+        .selectinload(UnitName.district)
     )
     result = await db.execute(stmt)
     member = result.scalar_one_or_none()
@@ -733,6 +768,7 @@ async def add_individual_participant(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Participant not found"
         )
+    await require_unit_in_current_season(db, member.registered_user_id)
     
     # Check if excluded
     stmt = select(KalamelaExcludeMembers).where(
@@ -824,9 +860,13 @@ async def add_individual_participant(
     )
     
     # Create participation
+    snap = member_snapshot(member)
     participation = IndividualEventParticipation(
         individual_event_id=data.individual_event_id,
         participant_id=member.id,
+        participant_name=snap["participant_name"],
+        unit_name=snap["unit_name"],
+        district_name=snap["district_name"],
         added_by_id=user.id,
         chest_number=chest_number,
         seniority_category=data.seniority_category,
@@ -872,6 +912,8 @@ async def add_group_participants(
     # Check all members exist and are from same unit
     stmt = select(UnitMembers).where(UnitMembers.id.in_(data.participant_ids)).options(
         selectinload(UnitMembers.registered_user)
+        .selectinload(CustomUser.unit_name)
+        .selectinload(UnitName.district)
     )
     result = await db.execute(stmt)
     members = list(result.scalars().all())
@@ -891,6 +933,7 @@ async def add_group_participants(
         )
     
     unit_id = unit_ids.pop()
+    await require_unit_in_current_season(db, members[0].registered_user_id)
     
     # Check if any excluded
     stmt = select(KalamelaExcludeMembers.members_id).where(
@@ -1013,11 +1056,16 @@ async def add_group_participants(
             )
     
     # Create participations
+    members_by_id = {member.id: member for member in members}
     participations = []
     for participant_id in data.participant_ids:
+        snap = member_snapshot(members_by_id[participant_id])
         participation = GroupEventParticipation(
             group_event_id=event.id,
             participant_id=participant_id,
+            participant_name=snap["participant_name"],
+            unit_name=snap["unit_name"],
+            district_name=snap["district_name"],
             chest_number=chest_number,
             added_by_id=user.id,
         )
@@ -1539,9 +1587,12 @@ async def create_kalamela_payment(
     
     # Upload proof file
     _, file_path = save_upload_file(file, subdir="kalamela/payments")
-    
-    total_amount = (individual_events_count * INDIVIDUAL_FEE + 
-                   group_events_count * GROUP_FEE)
+
+    fees = await get_fee_config(db)
+    total_amount = (
+        individual_events_count * fees["individual_event_fee"]
+        + group_events_count * fees["group_event_fee"]
+    )
     
     payment = KalamelaPayments(
         paid_by_id=user.id,
@@ -1691,6 +1742,7 @@ async def create_appeal(
     # Create appeal
     appeal = Appeal(
         added_by_id=member.id,
+        appellant_name=member.name,
         chest_number=data.chest_number,
         event_name=data.event_name,
         statement=data.statement,
@@ -1699,10 +1751,11 @@ async def create_appeal(
     db.add(appeal)
     await db.flush()
     
+    appeal_fee = await get_appeal_fee(db)
     # Create appeal payment
     appeal_payment = AppealPayments(
         appeal_id=appeal.id,
-        total_amount_to_pay=APPEAL_FEE,
+        total_amount_to_pay=appeal_fee,
         payment_type=data.payment_type,
         payment_status="Confirmation Pending",
     )
@@ -1774,14 +1827,15 @@ async def view_all_individual_participants(
         if event_name not in participation_dict:
             participation_dict[event_name] = []
         
+        fields = entry_fields(p)
         participation_dict[event_name].append({
             "individual_event_participation_id": p.id,
             "individual_event_id": p.individual_event_id,
-            "participant_id": p.participant.id,
-            "participant_name": p.participant.name.title(),
-            "participant_unit": p.participant.registered_user.unit_name.name.title(),
-            "participant_district": p.participant.registered_user.unit_name.district.name.title(),
-            "participant_phone": p.participant.number,
+            "participant_id": fields["participant_id"],
+            "participant_name": (fields["participant_name"] or "").title(),
+            "participant_unit": (fields["unit_name"] or "").title(),
+            "participant_district": (fields["district_name"] or "").title(),
+            "participant_phone": fields["phone"],
             "participant_chest_number": p.chest_number,
         })
     
@@ -1810,7 +1864,8 @@ async def view_all_group_participants(
     
     for p in participations:
         event_name = p.group_event.name
-        team_code = p.participant.registered_user.unit_name.name.title()
+        fields = entry_fields(p)
+        team_code = (fields["unit_name"] or "").title()
         
         if event_name not in participation_dict:
             participation_dict[event_name] = {}
@@ -1822,11 +1877,11 @@ async def view_all_group_participants(
             "group_event_participation_id": p.id,
             "group_event_id": p.group_event_id,
             "group_event_max_allowed_limit": p.group_event.max_allowed_limit,
-            "participant_id": p.participant.id,
-            "participant_name": p.participant.name.title(),
-            "participant_unit": p.participant.registered_user.unit_name.name.title(),
-            "participant_district": p.participant.registered_user.unit_name.district.name.title(),
-            "participant_phone": p.participant.number,
+            "participant_id": fields["participant_id"],
+            "participant_name": (fields["participant_name"] or "").title(),
+            "participant_unit": (fields["unit_name"] or "").title(),
+            "participant_district": (fields["district_name"] or "").title(),
+            "participant_phone": fields["phone"],
             "participant_chest_number": p.chest_number,
             "total_count": len(participation_dict[event_name][team_code]) + 1,
         })
@@ -1888,6 +1943,19 @@ async def calculate_kalaprathibha(
             "combined_score": kalaprathibha_data[3],
             "event_count": kalaprathibha_data[2],
         }
+        if not use_live_names():
+            # ponytail: gender still comes from the live member, so a deleted member drops out of this ranking
+            snap = (
+                await db.execute(
+                    select(IndividualEventParticipation)
+                    .where(IndividualEventParticipation.participant_id == member.id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if snap:
+                kalaprathibha["participant_name"] = snap.participant_name or kalaprathibha["participant_name"]
+                kalaprathibha["participant_unit"] = snap.unit_name or kalaprathibha["participant_unit"]
+                kalaprathibha["participant_district"] = snap.district_name or kalaprathibha["participant_district"]
     
     # Kalathilakam (Female)
     stmt = select(
@@ -1935,6 +2003,18 @@ async def calculate_kalaprathibha(
             "combined_score": kalathilakam_data[3],
             "event_count": kalathilakam_data[2],
         }
+        if not use_live_names():
+            snap = (
+                await db.execute(
+                    select(IndividualEventParticipation)
+                    .where(IndividualEventParticipation.participant_id == member.id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if snap:
+                kalathilakam["participant_name"] = snap.participant_name or kalathilakam["participant_name"]
+                kalathilakam["participant_unit"] = snap.unit_name or kalathilakam["participant_unit"]
+                kalathilakam["participant_district"] = snap.district_name or kalathilakam["participant_district"]
     
     return {
         "kalaprathibha": kalaprathibha,
@@ -1963,9 +2043,9 @@ async def get_district_statistics(
     result = await db.execute(stmt)
     group_count = result.scalar() or 0
     
-    # Calculate amounts
-    individual_amount = individual_count * INDIVIDUAL_FEE
-    group_amount = group_count * GROUP_FEE
+    fees = await get_fee_config(db)
+    individual_amount = individual_count * fees["individual_event_fee"]
+    group_amount = group_count * fees["group_event_fee"]
     total_amount = individual_amount + group_amount
     
     # Get payment
@@ -2013,7 +2093,17 @@ async def exclude_member(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Member is already excluded"
         )
-    
+
+    member = (
+        await db.execute(select(UnitMembers).where(UnitMembers.id == member_id))
+    ).scalar_one_or_none()
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Member not found",
+        )
+    await require_unit_in_current_season(db, member.registered_user_id)
+
     excluded = KalamelaExcludeMembers(members_id=member_id)
     db.add(excluded)
     await db.commit()
@@ -2107,3 +2197,387 @@ async def check_schedule_conflict(
     
     result = await db.execute(stmt)
     return result.scalar_one_or_none() is not None
+
+
+def _skip_season(stmt):
+    return stmt.execution_options(skip_kalamela_season_filter=True)
+
+
+def season_payload(season: KalamelaSeason) -> Dict[str, Any]:
+    return {
+        "id": season.id,
+        "year": season.year,
+        "status": season.status,
+        "is_active": season.status == "active",
+        "opened_at": season.opened_at,
+        "closed_at": season.closed_at,
+    }
+
+
+async def list_seasons(db: AsyncSession) -> List[Dict[str, Any]]:
+    stmt = _skip_season(select(KalamelaSeason).order_by(KalamelaSeason.year.desc()))
+    seasons = (await db.execute(stmt)).scalars().all()
+    return [season_payload(season) for season in seasons]
+
+
+async def season_catalog(db: AsyncSession, season_id: int) -> Dict[str, Any]:
+    season = (
+        await db.execute(_skip_season(select(KalamelaSeason).where(KalamelaSeason.id == season_id)))
+    ).scalar_one_or_none()
+    if season is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kalamela season not found")
+
+    rules = (await db.execute(_skip_season(
+        select(KalamelaRules).where(KalamelaRules.season_id == season_id).order_by(KalamelaRules.rule_key)
+    ))).scalars().all()
+    fees = (await db.execute(_skip_season(
+        select(RegistrationFee).where(RegistrationFee.season_id == season_id).order_by(RegistrationFee.name)
+    ))).scalars().all()
+    individual = (await db.execute(_skip_season(
+        select(IndividualEvent).where(IndividualEvent.season_id == season_id).order_by(IndividualEvent.name)
+    ))).scalars().all()
+    group = (await db.execute(_skip_season(
+        select(GroupEvent).where(GroupEvent.season_id == season_id).order_by(GroupEvent.name)
+    ))).scalars().all()
+    return {
+        "season_id": season.id,
+        "year": season.year,
+        "rules": [
+            {"id": rule.id, "rule_key": rule.rule_key, "display_name": rule.display_name, "rule_value": rule.rule_value}
+            for rule in rules
+        ],
+        "fees": [
+            {
+                "id": fee.id,
+                "name": fee.name,
+                "event_type": fee.event_type.value if hasattr(fee.event_type, "value") else fee.event_type,
+                "amount": fee.amount,
+            }
+            for fee in fees
+        ],
+        "individual_events": [{"id": event.id, "name": event.name} for event in individual],
+        "group_events": [{"id": event.id, "name": event.name} for event in group],
+    }
+
+
+async def open_kalamela_season(db: AsyncSession, year: int) -> KalamelaSeason:
+    """Close the active season and insert an empty active season."""
+    active = (
+        await db.execute(
+            _skip_season(select(KalamelaSeason).where(KalamelaSeason.status == "active").with_for_update())
+        )
+    ).scalar_one_or_none()
+    if active is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active Kalamela season")
+
+    pending_payments = await db.scalar(
+        _skip_season(
+            select(func.count()).select_from(KalamelaPayments).where(
+                KalamelaPayments.season_id == active.id,
+                KalamelaPayments.payment_status == PaymentStatus.PENDING,
+            )
+        )
+    ) or 0
+    pending_appeals = await db.scalar(
+        _skip_season(
+            select(func.count()).select_from(Appeal).where(
+                Appeal.season_id == active.id,
+                Appeal.status == AppealStatus.PENDING,
+            )
+        )
+    ) or 0
+    reason = open_season_block_reason(active.year, year, pending_payments, pending_appeals)
+    if reason:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=reason)
+
+    active.status = "closed"
+    active.closed_at = now_ist()
+    await db.flush()
+    opened = KalamelaSeason(year=year, status="active", opened_at=now_ist())
+    db.add(opened)
+    await db.commit()
+    await db.refresh(opened)
+    return opened
+
+
+def _rule_dict(rule: KalamelaRules) -> Dict[str, Any]:
+    return {
+        "id": rule.id,
+        "season_id": rule.season_id,
+        "rule_key": rule.rule_key,
+        "rule_category": rule.rule_category,
+        "rule_value": rule.rule_value,
+        "display_name": rule.display_name,
+        "description": rule.description,
+        "is_active": rule.is_active,
+    }
+
+
+def _fee_dict(fee: RegistrationFee) -> Dict[str, Any]:
+    return {
+        "id": fee.id,
+        "season_id": fee.season_id,
+        "name": fee.name,
+        "event_type": fee.event_type,
+        "amount": fee.amount,
+        "qr_code_id": fee.qr_code_id,
+    }
+
+
+def _individual_dict(event: IndividualEvent) -> Dict[str, Any]:
+    return {
+        "id": event.id,
+        "season_id": event.season_id,
+        "name": event.name,
+        "category_id": event.category_id,
+        "registration_fee_id": event.registration_fee_id,
+        "description": event.description,
+        "is_mandatory": event.is_mandatory,
+        "is_active": event.is_active,
+        "gender_restriction": event.gender_restriction,
+        "seniority_restriction": event.seniority_restriction,
+    }
+
+
+def _group_dict(event: GroupEvent) -> Dict[str, Any]:
+    return {
+        "id": event.id,
+        "season_id": event.season_id,
+        "name": event.name,
+        "category_id": event.category_id,
+        "description": event.description,
+        "registration_fee_id": event.registration_fee_id,
+        "is_mandatory": event.is_mandatory,
+        "is_active": event.is_active,
+        "gender_restriction": event.gender_restriction,
+        "seniority_restriction": event.seniority_restriction,
+        "max_allowed_limit": event.max_allowed_limit,
+        "min_allowed_limit": event.min_allowed_limit,
+        "per_unit_allowed_limit": event.per_unit_allowed_limit,
+    }
+
+
+def _schedule_dict(schedule: EventSchedule) -> Dict[str, Any]:
+    event_type = schedule.event_type.value if hasattr(schedule.event_type, "value") else schedule.event_type
+    return {
+        "id": schedule.id,
+        "season_id": schedule.season_id,
+        "event_id": schedule.event_id,
+        "event_type": event_type,
+        "stage_name": schedule.stage_name,
+        "start_time": schedule.start_time,
+        "end_time": schedule.end_time,
+        "status": schedule.status,
+        "created_by_id": schedule.created_by_id,
+    }
+
+
+def _fee_id_for_link(link: Optional[dict], fees_by_name: Dict[str, RegistrationFee]) -> Optional[int]:
+    if not link:
+        return None
+    if link["kind"] == "existing":
+        return link["id"]
+    return fees_by_name[link["name"]].id
+
+
+async def copy_into_active_season(db: AsyncSession, data: kala_schema.SeasonCopyRequest) -> Dict[str, Any]:
+    """Copy rules, fees, events, and those events' schedules into the active season."""
+    active = (
+        await db.execute(
+            _skip_season(select(KalamelaSeason).where(KalamelaSeason.status == "active").with_for_update())
+        )
+    ).scalar_one_or_none()
+    if active is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active Kalamela season")
+    if data.source_season_id == active.id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose an older season to copy from.")
+    source = await db.get(KalamelaSeason, data.source_season_id)
+    if source is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kalamela season not found")
+
+    async def load(model, season_id):
+        return (
+            await db.execute(_skip_season(select(model).where(model.season_id == season_id)))
+        ).scalars().all()
+
+    source_rules = await load(KalamelaRules, source.id)
+    source_fees = await load(RegistrationFee, source.id)
+    source_individual = await load(IndividualEvent, source.id)
+    source_group = await load(GroupEvent, source.id)
+    source_schedules = await load(EventSchedule, source.id)
+    active_rules = await load(KalamelaRules, active.id)
+    active_fees = await load(RegistrationFee, active.id)
+    active_individual = await load(IndividualEvent, active.id)
+    active_group = await load(GroupEvent, active.id)
+
+    events_sel = data.events if data.events == "all" else [item.model_dump() for item in data.events]
+    plan = plan_copy(
+        source_rules=[_rule_dict(rule) for rule in source_rules],
+        source_fees=[_fee_dict(fee) for fee in source_fees],
+        source_individual_events=[_individual_dict(event) for event in source_individual],
+        source_group_events=[_group_dict(event) for event in source_group],
+        source_schedules=[_schedule_dict(schedule) for schedule in source_schedules],
+        active_rule_keys=[rule.rule_key for rule in active_rules],
+        active_fee_names=[fee.name for fee in active_fees],
+        active_fees_by_name={fee.name: fee.id for fee in active_fees},
+        active_individual_names=[event.name for event in active_individual],
+        active_group_names=[event.name for event in active_group],
+        rules_sel=data.rules,
+        fees_sel=data.fees,
+        events_sel=events_sel,
+        include_schedules=data.include_schedules,
+        active_season_id=active.id,
+    )
+
+    fees_by_name: Dict[str, RegistrationFee] = {}
+    for fee_row in plan["fees"]:
+        fee = RegistrationFee(
+            name=fee_row["name"],
+            event_type=fee_row["event_type"],
+            amount=fee_row["amount"],
+            qr_code_id=fee_row.get("qr_code_id"),
+            season_id=active.id,
+        )
+        db.add(fee)
+        fees_by_name[fee.name] = fee
+    await db.flush()
+
+    new_event_ids: Dict[tuple, int] = {}
+    for event_row in plan["individual_events"]:
+        event = IndividualEvent(
+            name=event_row["name"],
+            category_id=event_row.get("category_id"),
+            registration_fee_id=_fee_id_for_link(event_row.get("fee_link"), fees_by_name),
+            description=event_row.get("description"),
+            is_mandatory=event_row["is_mandatory"],
+            is_active=event_row["is_active"],
+            gender_restriction=event_row.get("gender_restriction"),
+            seniority_restriction=event_row.get("seniority_restriction"),
+            season_id=active.id,
+        )
+        db.add(event)
+        await db.flush()
+        new_event_ids[("individual", event_row["source_id"])] = event.id
+    for event_row in plan["group_events"]:
+        event = GroupEvent(
+            name=event_row["name"],
+            category_id=event_row.get("category_id"),
+            description=event_row.get("description"),
+            registration_fee_id=_fee_id_for_link(event_row.get("fee_link"), fees_by_name),
+            is_mandatory=event_row["is_mandatory"],
+            is_active=event_row["is_active"],
+            gender_restriction=event_row.get("gender_restriction"),
+            seniority_restriction=event_row.get("seniority_restriction"),
+            max_allowed_limit=event_row["max_allowed_limit"],
+            min_allowed_limit=event_row["min_allowed_limit"],
+            per_unit_allowed_limit=event_row["per_unit_allowed_limit"],
+            season_id=active.id,
+        )
+        db.add(event)
+        await db.flush()
+        new_event_ids[("group", event_row["source_id"])] = event.id
+
+    for rule_row in plan["rules"]:
+        db.add(KalamelaRules(
+            rule_key=rule_row["rule_key"],
+            rule_category=rule_row["rule_category"],
+            rule_value=rule_row["rule_value"],
+            display_name=rule_row["display_name"],
+            description=rule_row.get("description"),
+            is_active=rule_row["is_active"],
+            season_id=active.id,
+        ))
+
+    for schedule_row in plan["schedules"]:
+        event_type = schedule_row["event_type"]
+        event_type_value = event_type.value if hasattr(event_type, "value") else event_type
+        db.add(EventSchedule(
+            event_id=new_event_ids[(event_type_value, schedule_row["source_event_id"])],
+            event_type=event_type if not isinstance(event_type, str) else EventType(event_type),
+            stage_name=schedule_row["stage_name"],
+            start_time=schedule_row["start_time"],
+            end_time=schedule_row["end_time"],
+            status=schedule_row["status"],
+            created_by_id=schedule_row.get("created_by_id"),
+            season_id=active.id,
+        ))
+
+    await db.commit()
+    invalidate_rules_cache()
+    return {
+        "copied": {
+            "rules": len(plan["rules"]),
+            "fees": len(plan["fees"]),
+            "individual_events": len(plan["individual_events"]),
+            "group_events": len(plan["group_events"]),
+            "schedules": len(plan["schedules"]),
+        },
+        "skipped": plan["skipped"],
+    }
+
+
+async def detach_members_from_kalamela(db: AsyncSession, member_ids: List[int]) -> None:
+    """Active season deletes the member's kalamela rows. Closed seasons keep them and null the member."""
+    if not member_ids:
+        return
+    active_id = (
+        await db.execute(_skip_season(select(KalamelaSeason.id).where(KalamelaSeason.status == "active")))
+    ).scalar_one_or_none()
+
+    if active_id is not None:
+        active_appeals = select(Appeal.id).where(
+            Appeal.added_by_id.in_(member_ids), Appeal.season_id == active_id
+        )
+        active_individual = (
+            select(IndividualEventParticipation.id)
+            .join(IndividualEvent, IndividualEventParticipation.individual_event_id == IndividualEvent.id)
+            .where(
+                IndividualEventParticipation.participant_id.in_(member_ids),
+                IndividualEvent.season_id == active_id,
+            )
+        )
+        active_group = (
+            select(GroupEventParticipation.id)
+            .join(GroupEvent, GroupEventParticipation.group_event_id == GroupEvent.id)
+            .where(
+                GroupEventParticipation.participant_id.in_(member_ids),
+                GroupEvent.season_id == active_id,
+            )
+        )
+        await db.execute(delete(AppealPayments).where(AppealPayments.appeal_id.in_(active_appeals)).execution_options(skip_kalamela_season_filter=True))
+        await db.execute(delete(Appeal).where(Appeal.id.in_(active_appeals)).execution_options(skip_kalamela_season_filter=True))
+        await db.execute(delete(IndividualEventScoreCard).where(IndividualEventScoreCard.event_participation_id.in_(active_individual)).execution_options(skip_kalamela_season_filter=True))
+        await db.execute(delete(IndividualEventParticipation).where(IndividualEventParticipation.id.in_(active_individual)).execution_options(skip_kalamela_season_filter=True))
+        await db.execute(delete(GroupEventParticipation).where(GroupEventParticipation.id.in_(active_group)).execution_options(skip_kalamela_season_filter=True))
+        await db.execute(delete(KalamelaExcludeMembers).where(
+            KalamelaExcludeMembers.members_id.in_(member_ids),
+            KalamelaExcludeMembers.season_id == active_id,
+        ).execution_options(skip_kalamela_season_filter=True))
+
+    closed_individual_events = select(IndividualEvent.id)
+    closed_group_events = select(GroupEvent.id)
+    appeal_where = Appeal.added_by_id.in_(member_ids)
+    exclude_where = KalamelaExcludeMembers.members_id.in_(member_ids)
+    if active_id is not None:
+        closed_individual_events = closed_individual_events.where(IndividualEvent.season_id != active_id)
+        closed_group_events = closed_group_events.where(GroupEvent.season_id != active_id)
+        appeal_where = and_(appeal_where, Appeal.season_id != active_id)
+        exclude_where = and_(exclude_where, KalamelaExcludeMembers.season_id != active_id)
+
+    closed_individual = select(IndividualEventParticipation.id).where(
+        IndividualEventParticipation.participant_id.in_(member_ids),
+        IndividualEventParticipation.individual_event_id.in_(closed_individual_events),
+    )
+    await db.execute(update(IndividualEventScoreCard).where(
+        IndividualEventScoreCard.event_participation_id.in_(closed_individual)
+    ).values(participant_id=None).execution_options(skip_kalamela_season_filter=True))
+    await db.execute(update(IndividualEventParticipation).where(
+        IndividualEventParticipation.id.in_(closed_individual)
+    ).values(participant_id=None).execution_options(skip_kalamela_season_filter=True))
+    await db.execute(update(GroupEventParticipation).where(
+        GroupEventParticipation.participant_id.in_(member_ids),
+        GroupEventParticipation.group_event_id.in_(closed_group_events),
+    ).values(participant_id=None).execution_options(skip_kalamela_season_filter=True))
+    await db.execute(update(Appeal).where(appeal_where).values(added_by_id=None).execution_options(skip_kalamela_season_filter=True))
+    await db.execute(update(KalamelaExcludeMembers).where(exclude_where).values(members_id=None).execution_options(skip_kalamela_season_filter=True))
+    await db.flush()

@@ -22,6 +22,10 @@ from app.conference.schemas import (
     ConferenceSettingsUpdate,
 )
 from app.conference import service as conference_service
+from app.units.registration_cycle_service import (
+    get_current_registration_year,
+    members_in_current_season,
+)
 
 router = APIRouter()
 
@@ -289,6 +293,7 @@ async def view_district_members(
     # Get members from the district
     from app.units.member_serialization import MEMBER_RESIDENCE_LOAD_OPTIONS, serialize_member
 
+    current_year = await get_current_registration_year(db)
     stmt = (
         select(UnitMembers)
         .join(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
@@ -296,7 +301,10 @@ async def view_district_members(
             selectinload(UnitMembers.registered_user).selectinload(CustomUser.unit_name),
             *MEMBER_RESIDENCE_LOAD_OPTIONS,
         )
-        .where(CustomUser.unit_name.has(clergy_district_id=district_id))
+        .where(
+            CustomUser.unit_name.has(clergy_district_id=district_id),
+            members_in_current_season(current_year),
+        )
         .order_by(UnitMembers.name)
     )
     result = await db.execute(stmt)

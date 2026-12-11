@@ -43,15 +43,8 @@ from app.units.schemas import (
 from app.units import registration_cycle_service as cycle_service
 from app.units import residence_service
 from app.units.gender_utils import normalize_member_gender
-from app.kalamela.models import (
-    Appeal,
-    AppealPayments,
-    GroupEventParticipation,
-    IndividualEventParticipation,
-    IndividualEventScoreCard,
-    KalamelaExcludeMembers,
-)
 from app.conference.models import ConferenceDelegate
+from app.kalamela.service import detach_members_from_kalamela
 
 
 async def remove_member_dependencies(db: AsyncSession, member_ids: List[int]) -> None:
@@ -59,40 +52,7 @@ async def remove_member_dependencies(db: AsyncSession, member_ids: List[int]) ->
     if not member_ids:
         return
 
-    appeal_ids = select(Appeal.id).where(Appeal.added_by_id.in_(member_ids))
-    individual_participation_ids = select(IndividualEventParticipation.id).where(
-        IndividualEventParticipation.participant_id.in_(member_ids)
-    )
-
-    await db.execute(
-        delete(AppealPayments).where(AppealPayments.appeal_id.in_(appeal_ids))
-    )
-    await db.execute(delete(Appeal).where(Appeal.added_by_id.in_(member_ids)))
-    await db.execute(
-        delete(IndividualEventScoreCard).where(
-            or_(
-                IndividualEventScoreCard.participant_id.in_(member_ids),
-                IndividualEventScoreCard.event_participation_id.in_(
-                    individual_participation_ids
-                ),
-            )
-        )
-    )
-    await db.execute(
-        delete(IndividualEventParticipation).where(
-            IndividualEventParticipation.participant_id.in_(member_ids)
-        )
-    )
-    await db.execute(
-        delete(GroupEventParticipation).where(
-            GroupEventParticipation.participant_id.in_(member_ids)
-        )
-    )
-    await db.execute(
-        delete(KalamelaExcludeMembers).where(
-            KalamelaExcludeMembers.members_id.in_(member_ids)
-        )
-    )
+    await detach_members_from_kalamela(db, member_ids)
     await db.execute(
         delete(UnitCouncilorChangeRequest).where(
             or_(

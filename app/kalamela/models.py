@@ -11,11 +11,13 @@ from sqlalchemy import (
     DateTime,
     Enum as SAEnum,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     UniqueConstraint,
     Float,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -59,6 +61,26 @@ class EventType(str, enum.Enum):
     GROUP = "group"
 
 
+class KalamelaSeason(Base):
+    """One Kalamela year. Only one row may be active."""
+
+    __tablename__ = "kalamela_season"
+    __table_args__ = (
+        Index(
+            "uq_kalamela_season_one_active",
+            "status",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    year: Mapped[int] = mapped_column(Integer, unique=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    opened_at: Mapped[datetime] = mapped_column(DateTime, default=now_ist, nullable=False)
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
 class PaymentQrCode(Base):
     """Reusable payment QR codes stored in cloud storage (B2)."""
 
@@ -99,11 +121,15 @@ class EventCategory(Base):
 
 
 class RegistrationFee(Base):
-    """Master table for registration fees."""
+    """Registration fees for one Kalamela season."""
     __tablename__ = "registration_fee"
+    __table_args__ = (
+        UniqueConstraint("season_id", "name", name="uq_registration_fee_season_name"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
     event_type: Mapped[EventType] = mapped_column(SAEnum(EventType, values_callable=lambda x: [e.value for e in x]), nullable=False)
     amount: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("custom_user.id"), nullable=True)
@@ -138,9 +164,13 @@ class RegistrationFee(Base):
 
 class IndividualEvent(Base):
     __tablename__ = "individual_event"
+    __table_args__ = (
+        UniqueConstraint("season_id", "name", name="uq_individual_event_season_name"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
     category_id: Mapped[Optional[int]] = mapped_column(ForeignKey("event_category.id"), nullable=True)
     registration_fee_id: Mapped[Optional[int]] = mapped_column(ForeignKey("registration_fee.id"), nullable=True)
     description: Mapped[Optional[str]] = mapped_column(String(1000))
@@ -170,9 +200,13 @@ class IndividualEvent(Base):
 
 class GroupEvent(Base):
     __tablename__ = "group_event"
+    __table_args__ = (
+        UniqueConstraint("season_id", "name", name="uq_group_event_season_name"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
     category_id: Mapped[Optional[int]] = mapped_column(ForeignKey("event_category.id"), nullable=True)
     description: Mapped[Optional[str]] = mapped_column(String(1000))
     registration_fee_id: Mapped[Optional[int]] = mapped_column(ForeignKey("registration_fee.id"), nullable=True)
@@ -206,7 +240,12 @@ class IndividualEventParticipation(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     individual_event_id: Mapped[int] = mapped_column(ForeignKey("individual_event.id"), nullable=False)
-    participant_id: Mapped[int] = mapped_column(ForeignKey("unit_members.id"), nullable=False)
+    participant_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("unit_members.id", ondelete="SET NULL"), nullable=True
+    )
+    participant_name: Mapped[Optional[str]] = mapped_column(String(255))
+    unit_name: Mapped[Optional[str]] = mapped_column(String(255))
+    district_name: Mapped[Optional[str]] = mapped_column(String(255))
     added_by_id: Mapped[int] = mapped_column(ForeignKey("custom_user.id"), nullable=False)
     chest_number: Mapped[Optional[str]] = mapped_column(String(50))
     seniority_category: Mapped[Optional[SeniorityCategory]] = mapped_column(SAEnum(SeniorityCategory))
@@ -218,7 +257,7 @@ class IndividualEventParticipation(Base):
     )
 
     individual_event: Mapped[IndividualEvent] = relationship("IndividualEvent", back_populates="participations")
-    participant: Mapped[UnitMembers] = relationship("UnitMembers")
+    participant: Mapped[Optional[UnitMembers]] = relationship("UnitMembers")
     added_by: Mapped[CustomUser] = relationship("CustomUser")
 
 
@@ -227,7 +266,12 @@ class GroupEventParticipation(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     group_event_id: Mapped[int] = mapped_column(ForeignKey("group_event.id"), nullable=False)
-    participant_id: Mapped[int] = mapped_column(ForeignKey("unit_members.id"), nullable=False)
+    participant_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("unit_members.id", ondelete="SET NULL"), nullable=True
+    )
+    participant_name: Mapped[Optional[str]] = mapped_column(String(255))
+    unit_name: Mapped[Optional[str]] = mapped_column(String(255))
+    district_name: Mapped[Optional[str]] = mapped_column(String(255))
     chest_number: Mapped[Optional[str]] = mapped_column(String(50))
     added_by_id: Mapped[int] = mapped_column(ForeignKey("custom_user.id"), nullable=False)
     created_on: Mapped[datetime] = mapped_column(DateTime, default=now_ist)
@@ -237,23 +281,30 @@ class GroupEventParticipation(Base):
     )
 
     group_event: Mapped[GroupEvent] = relationship("GroupEvent", back_populates="participations")
-    participant: Mapped[UnitMembers] = relationship("UnitMembers")
+    participant: Mapped[Optional[UnitMembers]] = relationship("UnitMembers")
     added_by: Mapped[CustomUser] = relationship("CustomUser")
 
 
 class KalamelaExcludeMembers(Base):
     __tablename__ = "kalamela_exclude_members"
+    __table_args__ = (
+        UniqueConstraint("season_id", "members_id", name="uq_kalamela_exclude_season_member"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    members_id: Mapped[int] = mapped_column(ForeignKey("unit_members.id"), unique=True, nullable=False)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
+    members_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("unit_members.id", ondelete="SET NULL"), nullable=True
+    )
 
-    member: Mapped[UnitMembers] = relationship("UnitMembers")
+    member: Mapped[Optional[UnitMembers]] = relationship("UnitMembers")
 
 
 class KalamelaPayments(Base):
     __tablename__ = "kalamela_payments"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
     paid_by_id: Mapped[int] = mapped_column(ForeignKey("custom_user.id"), nullable=False)
     individual_events_count: Mapped[int] = mapped_column(Integer, default=0)
     group_events_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -270,7 +321,9 @@ class IndividualEventScoreCard(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     event_participation_id: Mapped[int] = mapped_column(ForeignKey("individual_event_participation.id"), nullable=False)
-    participant_id: Mapped[int] = mapped_column(ForeignKey("unit_members.id"), nullable=False)
+    participant_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("unit_members.id", ondelete="SET NULL"), nullable=True
+    )
     
     # Input: marks out of 100 (supports decimal values)
     awarded_mark: Mapped[float] = mapped_column(Numeric(5, 2), default=0.0)
@@ -285,13 +338,14 @@ class IndividualEventScoreCard(Base):
     added_on: Mapped[datetime] = mapped_column(DateTime, default=now_ist)
 
     participation: Mapped[IndividualEventParticipation] = relationship("IndividualEventParticipation")
-    participant: Mapped[UnitMembers] = relationship("UnitMembers")
+    participant: Mapped[Optional[UnitMembers]] = relationship("UnitMembers")
 
 
 class GroupEventScoreCard(Base):
     __tablename__ = "group_event_score_card"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
     event_name: Mapped[str] = mapped_column(String(255), nullable=False)
     chest_number: Mapped[str] = mapped_column(String(50), nullable=False)
     
@@ -312,7 +366,11 @@ class Appeal(Base):
     __tablename__ = "appeal"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    added_by_id: Mapped[int] = mapped_column(ForeignKey("unit_members.id"), nullable=False)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
+    added_by_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("unit_members.id", ondelete="SET NULL"), nullable=True
+    )
+    appellant_name: Mapped[Optional[str]] = mapped_column(String(255))
     chest_number: Mapped[str] = mapped_column(String(50), nullable=False)
     event_name: Mapped[str] = mapped_column(String(255), nullable=False)
     statement: Mapped[str] = mapped_column(String(1000), nullable=False)
@@ -320,7 +378,7 @@ class Appeal(Base):
     status: Mapped[AppealStatus] = mapped_column(SAEnum(AppealStatus), default=AppealStatus.PENDING)
     created_on: Mapped[datetime] = mapped_column(DateTime, default=now_ist)
 
-    added_by: Mapped[UnitMembers] = relationship("UnitMembers")
+    added_by: Mapped[Optional[UnitMembers]] = relationship("UnitMembers")
 
 
 class AppealPayments(Base):
@@ -348,7 +406,8 @@ class KalamelaRules(Base):
     __tablename__ = "kalamela_rules"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    rule_key: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
+    rule_key: Mapped[str] = mapped_column(String(100), nullable=False)
     rule_category: Mapped[RuleCategory] = mapped_column(
         SAEnum(RuleCategory, values_callable=lambda x: [e.value for e in x]), 
         nullable=False
@@ -360,6 +419,10 @@ class KalamelaRules(Base):
     created_on: Mapped[datetime] = mapped_column(DateTime, default=now_ist)
     updated_on: Mapped[datetime] = mapped_column(DateTime, default=now_ist, onupdate=now_ist)
     updated_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("custom_user.id"))
+
+    __table_args__ = (
+        UniqueConstraint("season_id", "rule_key", name="uq_kalamela_rules_season_key"),
+    )
 
     # Relationship
     updated_by: Mapped[Optional["CustomUser"]] = relationship("CustomUser")
@@ -379,6 +442,7 @@ class EventSchedule(Base):
     __tablename__ = "event_schedule"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    season_id: Mapped[int] = mapped_column(ForeignKey("kalamela_season.id"), nullable=False, index=True)
     event_id: Mapped[int] = mapped_column(Integer, nullable=False)
     event_type: Mapped[EventType] = mapped_column(
         SAEnum(EventType, values_callable=lambda x: [e.value for e in x]),

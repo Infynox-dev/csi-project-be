@@ -95,6 +95,49 @@ async def get_current_registration_year(db: AsyncSession) -> int:
     return current_year_ist()
 
 
+def cycle_completed_for_year(
+    cycle_year: Optional[int],
+    cycle_status: Optional[str],
+    current_year: int,
+) -> bool:
+    """True when this cycle is the current registration year and completed.
+
+    A previous-year completed cycle is not current. In-progress status is not current.
+    Callers still show the unit's live unit_members rows, including renewals added earlier.
+    """
+    return cycle_year == current_year and cycle_status == REGISTRATION_COMPLETED
+
+
+def members_in_current_season(current_year: int):
+    """SQL condition: the member's unit completed registration for current_year.
+
+    Same decision as cycle_completed_for_year. Apply on queries that list or pick
+    unit members. Do not apply it to saved participation or delegate rows.
+    """
+    return UnitMembers.registered_user_id.in_(
+        select(UnitRegistrationCycle.registered_user_id).where(
+            UnitRegistrationCycle.registration_year == current_year,
+            UnitRegistrationCycle.status == REGISTRATION_COMPLETED,
+        )
+    )
+
+
+async def require_unit_in_current_season(db: AsyncSession, registered_user_id: int) -> None:
+    """Reject a new member selection when the unit has not completed the current season."""
+    current_year = await get_current_registration_year(db)
+    cycle = await get_cycle(db, registered_user_id, current_year)
+    if cycle_completed_for_year(
+        cycle.registration_year if cycle else None,
+        cycle.status if cycle else None,
+        current_year,
+    ):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="This unit has not completed registration for the current season.",
+    )
+
+
 async def is_registration_enabled(db: AsyncSession) -> bool:
     settings = await get_site_settings(db)
     return bool(settings and settings.registration_enabled)

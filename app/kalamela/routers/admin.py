@@ -17,6 +17,10 @@ from app.common.cache import get_cache, set_cache
 from app.admin.routers.site import get_public_file_url
 from app.auth.models import CustomUser, UnitMembers, UnitName, ClergyDistrict, UserType
 from app.units.gender_utils import normalize_member_gender, validate_member_gender
+from app.units.registration_cycle_service import (
+    get_current_registration_year,
+    members_in_current_season,
+)
 from app.kalamela.models import (
     IndividualEvent,
     GroupEvent,
@@ -74,8 +78,17 @@ from app.kalamela.schemas import (
     ScheduleStatus as ScheduleStatusSchema,
 )
 from app.kalamela import service as kalamela_service
+from app.kalamela.season import (
+    appellant_label,
+    bind_staff_season,
+    choose_label,
+    current_season,
+    entry_fields,
+    season_cache_key,
+)
+from app.kalamela.schemas import OpenSeasonRequest, SeasonCopyRequest
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(bind_staff_season)])
 
 
 async def get_admin_user(
@@ -88,6 +101,46 @@ async def get_admin_user(
             detail="Access denied. Admin privileges required."
         )
     return current_user
+
+
+@router.get("/seasons")
+async def list_seasons(
+    current_user: CustomUser = Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    del current_user
+    return await kalamela_service.list_seasons(db)
+
+
+@router.get("/seasons/{season_id}/catalog")
+async def season_catalog(
+    season_id: int,
+    current_user: CustomUser = Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    del current_user
+    return await kalamela_service.season_catalog(db, season_id)
+
+
+@router.post("/seasons", status_code=status.HTTP_201_CREATED)
+async def open_season(
+    data: OpenSeasonRequest,
+    current_user: CustomUser = Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    del current_user
+    season = await kalamela_service.open_kalamela_season(db, data.year)
+    return kalamela_service.season_payload(season)
+
+
+@router.post("/seasons/copy")
+async def copy_season(
+    data: SeasonCopyRequest,
+    current_user: CustomUser = Depends(get_admin_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    del current_user
+    return await kalamela_service.copy_into_active_season(db, data)
 
 
 # =============================================================================
@@ -746,10 +799,14 @@ async def view_unit_members(
     # Get members
     from app.units.member_serialization import MEMBER_RESIDENCE_LOAD_OPTIONS, serialize_member
 
+    current_year = await get_current_registration_year(db)
     stmt = (
         select(UnitMembers)
         .join(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
-        .where(CustomUser.unit_name_id == unit_id)
+        .where(
+            CustomUser.unit_name_id == unit_id,
+            members_in_current_season(current_year),
+        )
         .options(
             selectinload(UnitMembers.registered_user),
             *MEMBER_RESIDENCE_LOAD_OPTIONS,
@@ -1304,20 +1361,9 @@ async def view_events_preview(
             total_group_teams.append(team_code)
     group_count = len(total_group_teams)
     
-    # Get default fees from registration_fee table (fallback to hardcoded if not found)
-    from app.kalamela.models import EventType
-    
-    # Get default individual fee
-    stmt = select(RegistrationFee).where(RegistrationFee.event_type == EventType.INDIVIDUAL).order_by(RegistrationFee.id).limit(1)
-    result = await db.execute(stmt)
-    default_individual_fee = result.scalar_one_or_none()
-    individual_fee_amount = default_individual_fee.amount if default_individual_fee else 50
-    
-    # Get default group fee
-    stmt = select(RegistrationFee).where(RegistrationFee.event_type == EventType.GROUP).order_by(RegistrationFee.id).limit(1)
-    result = await db.execute(stmt)
-    default_group_fee = result.scalar_one_or_none()
-    group_fee_amount = default_group_fee.amount if default_group_fee else 100
+    fees = await kalamela_service.get_fee_config(db)
+    individual_fee_amount = fees["individual_event_fee"]
+    group_fee_amount = fees["group_event_fee"]
     
     individual_amount = individual_count * individual_fee_amount
     group_amount = group_count * group_fee_amount
@@ -1479,7 +1525,7 @@ async def get_individual_candidates_by_id(
         {
             "event_participation_id": p.id,
             "chest_number": p.chest_number,
-            "participant_name": p.participant.name if p.participant else None,
+            "participant_name": entry_fields(p)["participant_name"],
             "event_name": p.individual_event.name if p.individual_event else None,
             "event_id": p.individual_event_id,
         }
@@ -1508,7 +1554,7 @@ async def get_individual_candidates(
         {
             "event_participation_id": p.id,
             "chest_number": p.chest_number,
-            "participant_name": p.participant.name,
+            "participant_name": entry_fields(p)["participant_name"],
             "event_name": p.individual_event.name,
         }
         for p in participations
@@ -1600,7 +1646,7 @@ async def view_individual_scores(
     """View all individual scores grouped by event (optimized single query with caching)."""
     
     # Check cache first
-    cache_key = "individual_scores_all"
+    cache_key = season_cache_key("individual_scores_all")
     if not refresh:
         cached_data = get_cache(cache_key)
         if cached_data is not None:
@@ -1621,6 +1667,9 @@ async def view_individual_scores(
             IndividualEventScoreCard.total_points,
             IndividualEventScoreCard.added_on,
             IndividualEventParticipation.chest_number,
+            IndividualEventParticipation.participant_name.label("snap_name"),
+            IndividualEventParticipation.unit_name.label("snap_unit"),
+            IndividualEventParticipation.district_name.label("snap_district"),
             UnitMembers.name.label("participant_name"),
             UnitName.name.label("unit_name"),
             ClergyDistrict.name.label("district_name"),
@@ -1634,11 +1683,11 @@ async def view_individual_scores(
             IndividualEvent,
             IndividualEventParticipation.individual_event_id == IndividualEvent.id
         )
-        .join(
+        .outerjoin(
             UnitMembers,
             IndividualEventScoreCard.participant_id == UnitMembers.id
         )
-        .join(
+        .outerjoin(
             CustomUser,
             UnitMembers.registered_user_id == CustomUser.id
         )
@@ -1668,10 +1717,10 @@ async def view_individual_scores(
             "event_name": event_name,
             "event_participation_id": row.event_participation_id,
             "participant_id": row.participant_id,
-            "participant_name": row.participant_name,
+            "participant_name": choose_label(row.participant_name, row.snap_name),
             "chest_number": row.chest_number,
-            "unit_name": row.unit_name,
-            "district_name": row.district_name,
+            "unit_name": choose_label(row.unit_name, row.snap_unit),
+            "district_name": choose_label(row.district_name, row.snap_district),
             "awarded_mark": row.awarded_mark,
             "grade": row.grade,
             "grade_points": row.grade_points or 0,
@@ -1698,7 +1747,7 @@ async def view_group_scores(
     """View all group scores grouped by event (optimized with caching)."""
     
     # Check cache first
-    cache_key = "group_scores_all"
+    cache_key = season_cache_key("group_scores_all")
     if not refresh:
         cached_data = get_cache(cache_key)
         if cached_data is not None:
@@ -1939,7 +1988,10 @@ async def get_scores_for_event(
                 "id": s.id,
                 "event_participation_id": s.event_participation_id,
                 "participant_id": s.participant_id,
-                "participant_name": s.participant.name if s.participant else None,
+                "participant_name": choose_label(
+                    s.participant.name if s.participant else None,
+                    s.participation.participant_name if s.participation else None,
+                ),
                 "chest_number": s.participation.chest_number if s.participation else None,
                 "unit_name": s.participant.registered_user.unit_name.name if s.participant and s.participant.registered_user and s.participant.registered_user.unit_name else None,
                 "district_name": s.participant.registered_user.unit_name.district.name if s.participant and s.participant.registered_user and s.participant.registered_user.unit_name and s.participant.registered_user.unit_name.district else None,
@@ -2023,7 +2075,7 @@ async def list_all_appeals(
         {
             "id": ap.id,
             "appeal_id": ap.appeal_id,
-            "participant_name": ap.appeal.added_by.name if ap.appeal else None,
+            "participant_name": appellant_label(ap.appeal) if ap.appeal else None,
             "event_name": ap.appeal.event_name if ap.appeal else None,
             "chest_number": ap.appeal.chest_number if ap.appeal else None,
             "statement": ap.appeal.statement if ap.appeal else None,
@@ -2059,7 +2111,7 @@ async def get_unit_wise_results(
     """Get all results grouped by unit (optimized single query with caching)."""
     
     # Check cache first
-    cache_key = "unit_wise_results"
+    cache_key = season_cache_key("unit_wise_results")
     if not refresh:
         cached_data = get_cache(cache_key)
         if cached_data is not None:
@@ -2069,6 +2121,7 @@ async def get_unit_wise_results(
     stmt = (
         select(
             UnitName.name.label("unit_name"),
+            IndividualEventParticipation.unit_name.label("snap_unit"),
             IndividualEventScoreCard.id,
             IndividualEventScoreCard.participant_id,
             IndividualEventScoreCard.awarded_mark,
@@ -2076,10 +2129,14 @@ async def get_unit_wise_results(
             IndividualEventScoreCard.total_points,
         )
         .select_from(IndividualEventScoreCard)
-        .join(UnitMembers, IndividualEventScoreCard.participant_id == UnitMembers.id)
-        .join(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
-        .join(UnitName, CustomUser.unit_name_id == UnitName.id)
-        .order_by(UnitName.name, IndividualEventScoreCard.total_points.desc())
+        .join(
+            IndividualEventParticipation,
+            IndividualEventScoreCard.event_participation_id == IndividualEventParticipation.id,
+        )
+        .outerjoin(UnitMembers, IndividualEventScoreCard.participant_id == UnitMembers.id)
+        .outerjoin(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
+        .outerjoin(UnitName, CustomUser.unit_name_id == UnitName.id)
+        .order_by(IndividualEventScoreCard.total_points.desc())
     )
     
     result = await db.execute(stmt)
@@ -2088,7 +2145,7 @@ async def get_unit_wise_results(
     # Group results by unit name
     results_dict = {}
     for row in rows:
-        unit_name = row.unit_name
+        unit_name = choose_label(row.unit_name, row.snap_unit) or "Unknown"
         if unit_name not in results_dict:
             results_dict[unit_name] = [{"unit_results": []}]
         
@@ -2116,7 +2173,7 @@ async def get_district_wise_results(
 ):
     """Get results per district with aggregated points — single query."""
     from app.common.cache import get_cache, set_cache
-    cache_key = "district_wise_results"
+    cache_key = season_cache_key("district_wise_results")
     if not refresh:
         cached = get_cache(cache_key)
         if cached is not None:
@@ -2125,6 +2182,7 @@ async def get_district_wise_results(
     stmt = (
         select(
             ClergyDistrict.name.label("district_name"),
+            IndividualEventParticipation.district_name.label("snap_district"),
             IndividualEventScoreCard.id.label("score_id"),
             IndividualEventScoreCard.participant_id,
             IndividualEventScoreCard.awarded_mark,
@@ -2132,11 +2190,15 @@ async def get_district_wise_results(
             IndividualEventScoreCard.total_points,
         )
         .select_from(IndividualEventScoreCard)
-        .join(UnitMembers, IndividualEventScoreCard.participant_id == UnitMembers.id)
-        .join(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
-        .join(UnitName, CustomUser.unit_name_id == UnitName.id)
-        .join(ClergyDistrict, UnitName.clergy_district_id == ClergyDistrict.id)
-        .order_by(ClergyDistrict.name, IndividualEventScoreCard.total_points.desc())
+        .join(
+            IndividualEventParticipation,
+            IndividualEventScoreCard.event_participation_id == IndividualEventParticipation.id,
+        )
+        .outerjoin(UnitMembers, IndividualEventScoreCard.participant_id == UnitMembers.id)
+        .outerjoin(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
+        .outerjoin(UnitName, CustomUser.unit_name_id == UnitName.id)
+        .outerjoin(ClergyDistrict, UnitName.clergy_district_id == ClergyDistrict.id)
+        .order_by(IndividualEventScoreCard.total_points.desc())
     )
     rows = (await db.execute(stmt)).all()
 
@@ -2145,7 +2207,7 @@ async def get_district_wise_results(
     district_totals: dict[str, int] = {}
 
     for row in rows:
-        d = row.district_name
+        d = choose_label(row.district_name, row.snap_district) or "Unknown"
         if d not in district_scores:
             district_scores[d] = []
             district_totals[d] = 0
@@ -2204,7 +2266,7 @@ async def export_events_data(
     return StreamingResponse(
         excel_file,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=kalamela_call_sheet_{district_name}.xlsx"}
+        headers={"Content-Disposition": f"attachment; filename=kalamela_call_sheet_{district_name}_{current_season().year}.xlsx"}
     )
 
 
@@ -2226,7 +2288,7 @@ async def export_chest_numbers(
     return StreamingResponse(
         excel_file,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": "attachment; filename=kalamela_chest_numbers.xlsx"}
+        headers={"Content-Disposition": f"attachment; filename=kalamela_chest_numbers_{current_season().year}.xlsx"}
     )
 
 
@@ -2264,8 +2326,16 @@ async def export_results(
             individual_results[event.name] = [
                 {
                     "position": idx + 1,
-                    "participant_name": score.participant.name,
-                    "unit_name": score.participant.registered_user.unit_name.name,
+                    "participant_name": choose_label(
+                        score.participant.name if score.participant else None,
+                        score.participation.participant_name if score.participation else None,
+                    ),
+                    "unit_name": choose_label(
+                        score.participant.registered_user.unit_name.name
+                        if score.participant and score.participant.registered_user and score.participant.registered_user.unit_name
+                        else None,
+                        score.participation.unit_name if score.participation else None,
+                    ),
                     "total_points": score.total_points,
                 }
                 for idx, score in enumerate(all_scores)
@@ -2297,7 +2367,7 @@ async def export_results(
     return StreamingResponse(
         excel_file,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": "attachment; filename=kalamela_results.xlsx"}
+        headers={"Content-Disposition": f"attachment; filename=kalamela_results_{current_season().year}.xlsx"}
     )
 
 
@@ -2861,6 +2931,7 @@ async def update_rule(
     rule.updated_by_id = current_user.id
     
     await db.commit()
+    kalamela_service.invalidate_rules_cache()
     await db.refresh(rule)
     
     return rule
@@ -2901,6 +2972,7 @@ async def create_rule(
     
     db.add(rule)
     await db.commit()
+    kalamela_service.invalidate_rules_cache()
     await db.refresh(rule)
     
     return rule
@@ -2929,5 +3001,6 @@ async def delete_rule(
     
     await db.delete(rule)
     await db.commit()
+    kalamela_service.invalidate_rules_cache()
     
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -2,7 +2,7 @@
 
 from datetime import date, datetime
 from enum import Enum
-from typing import List, Optional
+from typing import List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -647,3 +647,29 @@ class EventScheduleResponse(BaseModel):
     created_by_id: Optional[int] = None
     # Optional: Include event name for convenience
     event_name: Optional[str] = None
+
+
+class OpenSeasonRequest(BaseModel):
+    year: int = Field(..., ge=2000, le=3000)
+
+
+class SeasonEventRef(BaseModel):
+    id: int = Field(..., gt=0)
+    event_type: Literal["individual", "group"]
+
+
+class SeasonCopyRequest(BaseModel):
+    source_season_id: int = Field(..., gt=0)
+    rules: Union[Literal["all"], List[int]]
+    fees: Union[Literal["all"], List[int]]
+    events: Union[Literal["all"], List[SeasonEventRef]]
+    include_schedules: bool = False
+
+    @field_validator("rules", "fees")
+    @classmethod
+    def all_or_ids(cls, value):
+        if value == "all":
+            return value
+        if isinstance(value, list) and all(isinstance(item, int) for item in value):
+            return value
+        raise ValueError("must be 'all' or a list of ids")

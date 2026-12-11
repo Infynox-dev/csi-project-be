@@ -40,6 +40,7 @@ from app.admin.routers.site import get_public_file_url
 from app.units.registration_cycle_service import (
     compute_total_paid_for_approved_payments,
     recalculate_latest_approved_balance,
+    require_unit_in_current_season,
 )
 
 
@@ -563,6 +564,7 @@ async def add_conference_delegate_official(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Unit member not found"
         )
+    await require_unit_in_current_season(db, member.registered_user_id)
     
     # Get member's district
     stmt = select(CustomUser).where(CustomUser.id == member.registered_user_id).options(
@@ -815,18 +817,20 @@ async def add_conference_delegate_member(
         )
 
     member_result = await db.execute(
-        select(UnitMembers.id)
+        select(UnitMembers.registered_user_id)
         .join(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
         .where(
             UnitMembers.id == member_id,
             CustomUser.unit_name.has(clergy_district_id=official.clergy_district_id),
         )
     )
-    if member_result.scalar_one_or_none() is None:
+    registered_user_id = member_result.scalar_one_or_none()
+    if registered_user_id is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Member is not in your district",
         )
+    await require_unit_in_current_season(db, registered_user_id)
 
     if official.clergy_district_id is None:
         raise HTTPException(

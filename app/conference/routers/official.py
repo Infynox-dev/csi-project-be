@@ -19,6 +19,10 @@ from app.conference.schemas import (
     FoodPreferenceResponse,
 )
 from app.conference import service as conference_service
+from app.units.registration_cycle_service import (
+    get_current_registration_year,
+    members_in_current_season,
+)
 
 router = APIRouter()
 
@@ -94,6 +98,7 @@ async def view_conference(
         elif phone:
             official_phones.add(phone.strip())
 
+    current_year = await get_current_registration_year(db)
     stmt = (
         select(
             UnitMembers.id,
@@ -104,7 +109,10 @@ async def view_conference(
         )
         .join(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
         .outerjoin(UnitName, CustomUser.unit_name_id == UnitName.id)
-        .where(CustomUser.unit_name.has(clergy_district_id=current_user.clergy_district_id))
+        .where(
+            CustomUser.unit_name.has(clergy_district_id=current_user.clergy_district_id),
+            members_in_current_season(current_year),
+        )
         .order_by(UnitMembers.name)
     )
     result = await db.execute(stmt)

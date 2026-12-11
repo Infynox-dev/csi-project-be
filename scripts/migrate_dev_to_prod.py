@@ -41,6 +41,7 @@ ORDERED_TABLES = [
     "notices",  # Note: plural in actual DB
     "quick_links",  # Note: plural in actual DB
     "event_category",
+    "kalamela_season",
     "kalamela_rules",
     
     # Unit hierarchy

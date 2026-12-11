@@ -23,8 +23,9 @@ from app.kalamela.schemas import (
     KalaprathibhaResult,
 )
 from app.kalamela import service as kalamela_service
+from app.kalamela.season import bind_public_season, choose_label, entry_fields
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(bind_public_season)])
 
 
 # Public Access
@@ -113,11 +114,12 @@ async def find_participant_by_chest_number(
         result = await db.execute(stmt)
         score = result.scalar_one_or_none()
         
+        fields = entry_fields(p)
         individual_scores.append({
             "event_name": p.individual_event.name,
-            "participant_name": p.participant.name,
-            "unit_name": p.participant.registered_user.unit_name.name,
-            "district_name": p.participant.registered_user.unit_name.district.name,
+            "participant_name": fields["participant_name"],
+            "unit_name": fields["unit_name"],
+            "district_name": fields["district_name"],
             "chest_number": p.chest_number,
             "score": score.total_points if score else None,
             "grade": score.grade if score else None,
@@ -133,11 +135,12 @@ async def find_participant_by_chest_number(
         result = await db.execute(stmt)
         score = result.scalar_one_or_none()
         
+        fields = entry_fields(p)
         group_scores.append({
             "event_name": p.group_event.name,
-            "participant_name": p.participant.name,
-            "unit_name": p.participant.registered_user.unit_name.name,
-            "district_name": p.participant.registered_user.unit_name.district.name,
+            "participant_name": fields["participant_name"],
+            "unit_name": fields["unit_name"],
+            "district_name": fields["district_name"],
             "chest_number": p.chest_number,
             "score": score.total_points if score else None,
             "grade": score.grade if score else None,
@@ -183,9 +186,22 @@ async def get_top_results(db: AsyncSession = Depends(get_async_db)):
             individual_results[event.name] = [
                 {
                     "position": idx + 1,
-                    "participant_name": score.participant.name,
-                    "unit_name": score.participant.registered_user.unit_name.name,
-                    "district_name": score.participant.registered_user.unit_name.district.name,
+                    "participant_name": choose_label(
+                        score.participant.name if score.participant else None,
+                        score.participation.participant_name if score.participation else None,
+                    ),
+                    "unit_name": choose_label(
+                        score.participant.registered_user.unit_name.name
+                        if score.participant and score.participant.registered_user and score.participant.registered_user.unit_name
+                        else None,
+                        score.participation.unit_name if score.participation else None,
+                    ),
+                    "district_name": choose_label(
+                        score.participant.registered_user.unit_name.district.name
+                        if score.participant and score.participant.registered_user and score.participant.registered_user.unit_name and score.participant.registered_user.unit_name.district
+                        else None,
+                        score.participation.district_name if score.participation else None,
+                    ),
                     "chest_number": score.participation.chest_number,
                     "awarded_mark": score.awarded_mark,
                     "total_points": score.total_points,
@@ -332,7 +348,7 @@ async def check_appeal_eligibility(
         "eligible": True,
         "score_time": score_time,
         "time_remaining_minutes": int((timedelta(minutes=30) - time_elapsed).total_seconds() / 60),
-        "appeal_fee": 1000,
+        "appeal_fee": await kalamela_service.get_appeal_fee(db),
     }
 
 

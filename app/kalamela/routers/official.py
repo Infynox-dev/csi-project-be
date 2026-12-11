@@ -29,8 +29,13 @@ from app.kalamela.schemas import (
     KalamelaPaymentResponse,
 )
 from app.kalamela import service as kalamela_service
+from app.kalamela.season import bind_staff_season, use_live_names
+from app.units.registration_cycle_service import (
+    get_current_registration_year,
+    members_in_current_season,
+)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(bind_staff_season)])
 
 
 async def get_official_user(
@@ -43,6 +48,15 @@ async def get_official_user(
             detail="Access denied. District official privileges required."
         )
     return current_user
+
+
+@router.get("/seasons")
+async def list_seasons(
+    current_user: CustomUser = Depends(get_official_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    del current_user
+    return await kalamela_service.list_seasons(db)
 
 
 def calculate_age(dob: Optional[date]) -> Optional[int]:
@@ -200,6 +214,9 @@ async def list_district_members(
     ).options(
         selectinload(UnitMembers.registered_user).selectinload(CustomUser.unit_name)
     )
+    if use_live_names():  # active Kalamela season; closed seasons keep their screens
+        current_year = await get_current_registration_year(db)
+        stmt = stmt.where(members_in_current_season(current_year))
     
     # Filter by unit if provided
     if unit_id:
