@@ -2239,6 +2239,44 @@ async def season_catalog(db: AsyncSession, season_id: int) -> Dict[str, Any]:
     group = (await db.execute(_skip_season(
         select(GroupEvent).where(GroupEvent.season_id == season_id).order_by(GroupEvent.name)
     ))).scalars().all()
+
+    async def counts(stmt):
+        return {row[0]: row[1] for row in (await db.execute(_skip_season(stmt))).all()}
+
+    individual_entries = await counts(
+        select(IndividualEventParticipation.individual_event_id, func.count())
+        .join(IndividualEvent, IndividualEventParticipation.individual_event_id == IndividualEvent.id)
+        .where(IndividualEvent.season_id == season_id)
+        .group_by(IndividualEventParticipation.individual_event_id)
+    )
+    group_entries = await counts(
+        select(GroupEventParticipation.group_event_id, func.count())
+        .join(GroupEvent, GroupEventParticipation.group_event_id == GroupEvent.id)
+        .where(GroupEvent.season_id == season_id)
+        .group_by(GroupEventParticipation.group_event_id)
+    )
+    individual_scores = await counts(
+        select(IndividualEvent.id, func.count())
+        .join(IndividualEventParticipation, IndividualEventParticipation.individual_event_id == IndividualEvent.id)
+        .join(IndividualEventScoreCard, IndividualEventScoreCard.event_participation_id == IndividualEventParticipation.id)
+        .where(IndividualEvent.season_id == season_id)
+        .group_by(IndividualEvent.id)
+    )
+    group_scores = await counts(
+        select(GroupEventScoreCard.event_name, func.count())
+        .where(GroupEventScoreCard.season_id == season_id)
+        .group_by(GroupEventScoreCard.event_name)
+    )
+    schedule_rows = (await db.execute(_skip_season(
+        select(EventSchedule.event_id, EventSchedule.event_type, func.count())
+        .where(EventSchedule.season_id == season_id)
+        .group_by(EventSchedule.event_id, EventSchedule.event_type)
+    ))).all()
+    schedules = {}
+    for event_id, event_type, count in schedule_rows:
+        kind = event_type.value if hasattr(event_type, "value") else event_type
+        schedules[(kind, event_id)] = count
+
     return {
         "season_id": season.id,
         "year": season.year,
@@ -2255,13 +2293,31 @@ async def season_catalog(db: AsyncSession, season_id: int) -> Dict[str, Any]:
             }
             for fee in fees
         ],
-        "individual_events": [{"id": event.id, "name": event.name} for event in individual],
-        "group_events": [{"id": event.id, "name": event.name} for event in group],
+        "individual_events": [
+            {
+                "id": event.id,
+                "name": event.name,
+                "entries": individual_entries.get(event.id, 0),
+                "scores": individual_scores.get(event.id, 0),
+                "schedules": schedules.get(("individual", event.id), 0),
+            }
+            for event in individual
+        ],
+        "group_events": [
+            {
+                "id": event.id,
+                "name": event.name,
+                "entries": group_entries.get(event.id, 0),
+                "scores": group_scores.get(event.name, 0),
+                "schedules": schedules.get(("group", event.id), 0),
+            }
+            for event in group
+        ],
     }
 
 
-async def open_kalamela_season(db: AsyncSession, year: int) -> KalamelaSeason:
-    """Close the active season and insert an empty active season."""
+async def open_kalamela_season(db: AsyncSession, data: kala_schema.OpenSeasonRequest) -> Dict[str, Any]:
+    """Close the active season and open the next one, carrying the admin's selection."""
     active = (
         await db.execute(
             _skip_season(select(KalamelaSeason).where(KalamelaSeason.status == "active").with_for_update())
@@ -2286,18 +2342,34 @@ async def open_kalamela_season(db: AsyncSession, year: int) -> KalamelaSeason:
             )
         )
     ) or 0
-    reason = open_season_block_reason(active.year, year, pending_payments, pending_appeals)
+    reason = open_season_block_reason(active.year, data.year, pending_payments, pending_appeals)
     if reason:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=reason)
 
     active.status = "closed"
     active.closed_at = now_ist()
     await db.flush()
-    opened = KalamelaSeason(year=year, status="active", opened_at=now_ist())
+    opened = KalamelaSeason(year=data.year, status="active", opened_at=now_ist())
     db.add(opened)
+    await db.flush()
+    carry = await copy_into_active_season(
+        db,
+        kala_schema.SeasonCopyRequest(
+            source_season_id=active.id,
+            rules=data.rules,
+            fees=data.fees,
+            events=data.events,
+            include_schedules=data.include_schedules,
+            include_entries=data.include_entries,
+            include_scores=data.include_scores,
+        ),
+        commit=False,
+    )
     await db.commit()
     await db.refresh(opened)
-    return opened
+    payload = season_payload(opened)
+    payload["copied"] = carry["copied"]
+    return payload
 
 
 def _rule_dict(rule: KalamelaRules) -> Dict[str, Any]:
@@ -2372,6 +2444,61 @@ def _schedule_dict(schedule: EventSchedule) -> Dict[str, Any]:
     }
 
 
+def _individual_entry_dict(row: IndividualEventParticipation) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "individual_event_id": row.individual_event_id,
+        "participant_id": row.participant_id,
+        "participant_name": row.participant_name,
+        "unit_name": row.unit_name,
+        "district_name": row.district_name,
+        "added_by_id": row.added_by_id,
+        "chest_number": row.chest_number,
+        "seniority_category": row.seniority_category,
+    }
+
+
+def _group_entry_dict(row: GroupEventParticipation) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "group_event_id": row.group_event_id,
+        "participant_id": row.participant_id,
+        "participant_name": row.participant_name,
+        "unit_name": row.unit_name,
+        "district_name": row.district_name,
+        "added_by_id": row.added_by_id,
+        "chest_number": row.chest_number,
+    }
+
+
+def _individual_score_dict(row: IndividualEventScoreCard) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "event_participation_id": row.event_participation_id,
+        "participant_id": row.participant_id,
+        "awarded_mark": row.awarded_mark,
+        "grade": row.grade,
+        "grade_points": row.grade_points,
+        "rank": row.rank,
+        "rank_points": row.rank_points,
+        "total_points": row.total_points,
+    }
+
+
+def _group_score_dict(row: GroupEventScoreCard) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "event_name": row.event_name,
+        "chest_number": row.chest_number,
+        "awarded_mark": row.awarded_mark,
+        "grade": row.grade,
+        "grade_points": row.grade_points,
+        "rank": row.rank,
+        "rank_points": row.rank_points,
+        "total_points": row.total_points,
+    }
+
+
 def _fee_id_for_link(link: Optional[dict], fees_by_name: Dict[str, RegistrationFee]) -> Optional[int]:
     if not link:
         return None
@@ -2380,7 +2507,12 @@ def _fee_id_for_link(link: Optional[dict], fees_by_name: Dict[str, RegistrationF
     return fees_by_name[link["name"]].id
 
 
-async def copy_into_active_season(db: AsyncSession, data: kala_schema.SeasonCopyRequest) -> Dict[str, Any]:
+async def copy_into_active_season(
+    db: AsyncSession,
+    data: kala_schema.SeasonCopyRequest,
+    *,
+    commit: bool = True,
+) -> Dict[str, Any]:
     """Copy rules, fees, events, and those events' schedules into the active season."""
     active = (
         await db.execute(
@@ -2411,6 +2543,41 @@ async def copy_into_active_season(db: AsyncSession, data: kala_schema.SeasonCopy
     active_group = await load(GroupEvent, active.id)
 
     events_sel = data.events if data.events == "all" else [item.model_dump() for item in data.events]
+    if (data.include_entries or data.include_scores) and events_sel == []:
+        events_sel = "all"
+    source_individual_entries = (
+        await db.execute(
+            _skip_season(
+                select(IndividualEventParticipation)
+                .join(IndividualEvent, IndividualEventParticipation.individual_event_id == IndividualEvent.id)
+                .where(IndividualEvent.season_id == source.id)
+            )
+        )
+    ).scalars().all()
+    source_group_entries = (
+        await db.execute(
+            _skip_season(
+                select(GroupEventParticipation)
+                .join(GroupEvent, GroupEventParticipation.group_event_id == GroupEvent.id)
+                .where(GroupEvent.season_id == source.id)
+            )
+        )
+    ).scalars().all()
+    source_individual_scores = (
+        await db.execute(
+            _skip_season(
+                select(IndividualEventScoreCard)
+                .join(IndividualEventParticipation, IndividualEventScoreCard.event_participation_id == IndividualEventParticipation.id)
+                .join(IndividualEvent, IndividualEventParticipation.individual_event_id == IndividualEvent.id)
+                .where(IndividualEvent.season_id == source.id)
+            )
+        )
+    ).scalars().all()
+    source_group_scores = (
+        await db.execute(
+            _skip_season(select(GroupEventScoreCard).where(GroupEventScoreCard.season_id == source.id))
+        )
+    ).scalars().all()
     plan = plan_copy(
         source_rules=[_rule_dict(rule) for rule in source_rules],
         source_fees=[_fee_dict(fee) for fee in source_fees],
@@ -2426,6 +2593,12 @@ async def copy_into_active_season(db: AsyncSession, data: kala_schema.SeasonCopy
         fees_sel=data.fees,
         events_sel=events_sel,
         include_schedules=data.include_schedules,
+        include_entries=data.include_entries,
+        include_scores=data.include_scores,
+        source_individual_entries=[_individual_entry_dict(row) for row in source_individual_entries],
+        source_group_entries=[_group_entry_dict(row) for row in source_group_entries],
+        source_individual_scores=[_individual_score_dict(row) for row in source_individual_scores],
+        source_group_scores=[_group_score_dict(row) for row in source_group_scores],
         active_season_id=active.id,
     )
 
@@ -2502,7 +2675,57 @@ async def copy_into_active_season(db: AsyncSession, data: kala_schema.SeasonCopy
             season_id=active.id,
         ))
 
-    await db.commit()
+    new_entry_ids: Dict[int, int] = {}
+    for row in plan["individual_entries"]:
+        entry = IndividualEventParticipation(
+            individual_event_id=new_event_ids[("individual", row["source_event_id"])],
+            participant_id=row.get("participant_id"),
+            participant_name=row.get("participant_name"),
+            unit_name=row.get("unit_name"),
+            district_name=row.get("district_name"),
+            added_by_id=row["added_by_id"],
+            chest_number=row.get("chest_number"),
+            seniority_category=row.get("seniority_category"),
+        )
+        db.add(entry)
+        await db.flush()
+        new_entry_ids[row["source_id"]] = entry.id
+    for row in plan["group_entries"]:
+        db.add(GroupEventParticipation(
+            group_event_id=new_event_ids[("group", row["source_event_id"])],
+            participant_id=row.get("participant_id"),
+            participant_name=row.get("participant_name"),
+            unit_name=row.get("unit_name"),
+            district_name=row.get("district_name"),
+            added_by_id=row["added_by_id"],
+            chest_number=row.get("chest_number"),
+        ))
+    for row in plan["individual_scores"]:
+        db.add(IndividualEventScoreCard(
+            event_participation_id=new_entry_ids[row["source_entry_id"]],
+            participant_id=row.get("participant_id"),
+            awarded_mark=row["awarded_mark"],
+            grade=row.get("grade"),
+            grade_points=row["grade_points"],
+            rank=row.get("rank"),
+            rank_points=row["rank_points"],
+            total_points=row["total_points"],
+        ))
+    for row in plan["group_scores"]:
+        db.add(GroupEventScoreCard(
+            season_id=active.id,
+            event_name=row["event_name"],
+            chest_number=row["chest_number"],
+            awarded_mark=row["awarded_mark"],
+            grade=row.get("grade"),
+            grade_points=row["grade_points"],
+            rank=row.get("rank"),
+            rank_points=row["rank_points"],
+            total_points=row["total_points"],
+        ))
+
+    if commit:
+        await db.commit()
     invalidate_rules_cache()
     return {
         "copied": {
@@ -2511,6 +2734,10 @@ async def copy_into_active_season(db: AsyncSession, data: kala_schema.SeasonCopy
             "individual_events": len(plan["individual_events"]),
             "group_events": len(plan["group_events"]),
             "schedules": len(plan["schedules"]),
+            "individual_entries": len(plan["individual_entries"]),
+            "group_entries": len(plan["group_entries"]),
+            "individual_scores": len(plan["individual_scores"]),
+            "group_scores": len(plan["group_scores"]),
         },
         "skipped": plan["skipped"],
     }

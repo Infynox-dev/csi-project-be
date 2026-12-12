@@ -154,3 +154,67 @@ def test_copy_creates_new_rows_skips_existing_names_and_leaves_source():
     assert reused["fees"] == []
     assert reused["group_events"][0]["fee_link"] == {"kind": "existing", "id": 8}
     assert reused["group_events"][0]["fee_link"]["id"] != 5
+
+
+def test_carry_entries_and_scores_follow_selected_events():
+    plan = _plan(
+        include_entries=True,
+        include_scores=True,
+        source_individual_entries=[{
+            "id": 4,
+            "individual_event_id": 9,
+            "participant_id": 7,
+            "participant_name": "Ada",
+            "chest_number": "101",
+            "added_by_id": 3,
+        }],
+        source_individual_scores=[{
+            "id": 6,
+            "event_participation_id": 4,
+            "participant_id": 7,
+            "awarded_mark": 80,
+            "grade": "A",
+            "grade_points": 5,
+            "rank": 1,
+            "rank_points": 5,
+            "total_points": 10,
+        }],
+        source_group_scores=[{
+            "id": 8,
+            "event_name": "Choir",
+            "chest_number": "CD-1",
+            "awarded_mark": 70,
+        }],
+    )
+    assert plan["individual_entries"] == []
+    assert plan["individual_scores"] == []
+    assert plan["group_scores"] == []
+
+    carried = _plan(
+        include_scores=True,
+        events_sel=[{"id": 9, "event_type": "group"}],
+        source_group_entries=[{
+            "id": 11,
+            "group_event_id": 9,
+            "participant_id": 7,
+            "participant_name": "Ada",
+            "chest_number": "CD-1",
+            "added_by_id": 3,
+        }],
+        source_group_scores=[{
+            "id": 8,
+            "event_name": "Choir",
+            "chest_number": "CD-1",
+            "awarded_mark": 70,
+            "grade": "B",
+            "grade_points": 3,
+            "rank": 1,
+            "rank_points": 5,
+            "total_points": 5,
+        }],
+    )
+    assert carried["group_entries"][0]["source_id"] == 11
+    assert carried["group_entries"][0]["source_event_id"] == 9
+    assert "id" not in carried["group_entries"][0]
+    assert carried["group_scores"][0]["season_id"] == 2
+    assert carried["group_scores"][0]["event_name"] == "Choir"

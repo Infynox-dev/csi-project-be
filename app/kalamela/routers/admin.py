@@ -129,8 +129,7 @@ async def open_season(
     db: AsyncSession = Depends(get_async_db),
 ):
     del current_user
-    season = await kalamela_service.open_kalamela_season(db, data.year)
-    return kalamela_service.season_payload(season)
+    return await kalamela_service.open_kalamela_season(db, data)
 
 
 @router.post("/seasons/copy")
@@ -2266,7 +2265,7 @@ async def export_events_data(
     return StreamingResponse(
         excel_file,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=kalamela_call_sheet_{district_name}_{current_season().year}.xlsx"}
+        headers={"Content-Disposition": f"attachment; filename=kalamela_call_sheet_{district_name}_{current_season().year - 1}-{current_season().year}.xlsx"}
     )
 
 
@@ -2288,7 +2287,7 @@ async def export_chest_numbers(
     return StreamingResponse(
         excel_file,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=kalamela_chest_numbers_{current_season().year}.xlsx"}
+        headers={"Content-Disposition": f"attachment; filename=kalamela_chest_numbers_{current_season().year - 1}-{current_season().year}.xlsx"}
     )
 
 
@@ -2367,7 +2366,7 @@ async def export_results(
     return StreamingResponse(
         excel_file,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=kalamela_results_{current_season().year}.xlsx"}
+        headers={"Content-Disposition": f"attachment; filename=kalamela_results_{current_season().year - 1}-{current_season().year}.xlsx"}
     )
 
 

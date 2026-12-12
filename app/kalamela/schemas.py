@@ -649,13 +649,19 @@ class EventScheduleResponse(BaseModel):
     event_name: Optional[str] = None
 
 
-class OpenSeasonRequest(BaseModel):
-    year: int = Field(..., ge=2000, le=3000)
-
-
 class SeasonEventRef(BaseModel):
     id: int = Field(..., gt=0)
     event_type: Literal["individual", "group"]
+
+
+class OpenSeasonRequest(BaseModel):
+    year: int = Field(..., ge=2000, le=3000)
+    rules: Union[Literal["all"], List[int]] = []
+    fees: Union[Literal["all"], List[int]] = []
+    events: Union[Literal["all"], List[SeasonEventRef]] = []
+    include_schedules: bool = False
+    include_entries: bool = False
+    include_scores: bool = False
 
 
 class SeasonCopyRequest(BaseModel):
@@ -664,6 +670,8 @@ class SeasonCopyRequest(BaseModel):
     fees: Union[Literal["all"], List[int]]
     events: Union[Literal["all"], List[SeasonEventRef]]
     include_schedules: bool = False
+    include_entries: bool = False
+    include_scores: bool = False
 
     @field_validator("rules", "fees")
     @classmethod

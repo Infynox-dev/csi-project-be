@@ -111,8 +111,8 @@ def open_season_block_reason(
     pending_payments: int,
     pending_appeals: int,
 ) -> Optional[str]:
-    if new_year <= active_year:
-        return f"Year must be greater than the active season ({active_year})."
+    if new_year != active_year + 1:
+        return f"The next season must be {active_year}–{active_year + 1}."
     if pending_payments or pending_appeals:
         return (
             "Cannot open a new season while the active season still has "
@@ -165,6 +165,12 @@ def plan_copy(
     events_sel: Union[str, Sequence[dict]],
     include_schedules: bool,
     active_season_id: int,
+    source_individual_entries: Sequence[dict] = (),
+    source_group_entries: Sequence[dict] = (),
+    source_individual_scores: Sequence[dict] = (),
+    source_group_scores: Sequence[dict] = (),
+    include_entries: bool = False,
+    include_scores: bool = False,
 ) -> dict[str, Any]:
     """Plan new rows for the active season. Does not mutate the source rows."""
     active_keys = set(active_rule_keys)
@@ -250,12 +256,61 @@ def plan_copy(
             new_schedule["event_type"] = schedule["event_type"]
             schedules_out.append(new_schedule)
 
+    carry_entries = include_entries or include_scores
+    individual_entries: list[dict] = []
+    group_entries: list[dict] = []
+    if carry_entries:
+        for row in source_individual_entries:
+            if ("individual", row["individual_event_id"]) not in copied_event_ids:
+                continue
+            new_row = _clone(row)
+            new_row["source_id"] = row["id"]
+            new_row["source_event_id"] = row["individual_event_id"]
+            individual_entries.append(new_row)
+        for row in source_group_entries:
+            if ("group", row["group_event_id"]) not in copied_event_ids:
+                continue
+            new_row = _clone(row)
+            new_row["source_id"] = row["id"]
+            new_row["source_event_id"] = row["group_event_id"]
+            group_entries.append(new_row)
+
+    copied_entry_ids = {row["source_id"] for row in individual_entries}
+    group_name_by_source = {event["source_id"]: event["name"] for event in group}
+    group_chests = {
+        (group_name_by_source[row["source_event_id"]], row.get("chest_number"))
+        for row in group_entries
+        if row.get("chest_number") and row["source_event_id"] in group_name_by_source
+    }
+    individual_scores: list[dict] = []
+    group_scores: list[dict] = []
+    if include_scores:
+        for row in source_individual_scores:
+            if row["event_participation_id"] not in copied_entry_ids:
+                continue
+            new_row = _clone(row, drop=("id", "event_participation_id"))
+            new_row["source_entry_id"] = row["event_participation_id"]
+            individual_scores.append(new_row)
+        copied_group_names = {event["name"] for event in group}
+        for row in source_group_scores:
+            if row["event_name"] not in copied_group_names:
+                continue
+            if (row["event_name"], row["chest_number"]) not in group_chests:
+                continue
+            new_row = _clone(row)
+            new_row["season_id"] = active_season_id
+            group_scores.append(new_row)
+
     return {
         "rules": rules_out,
         "fees": fees_out,
         "individual_events": individual,
         "group_events": group,
         "schedules": schedules_out,
+        "individual_entries": individual_entries,
+        "group_entries": group_entries,
+        "individual_scores": individual_scores,
+        "group_scores": group_scores,
         "skipped": {
             "rules": skipped_rules,
             "fees": skipped_fees,
