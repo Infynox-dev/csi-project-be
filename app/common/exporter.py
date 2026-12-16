@@ -859,7 +859,7 @@ def export_kalamela_call_sheet(
     - Title with merged cells
     - Group events by event → by team (unit name)
     - Individual events by event
-    - Columns: No., Chest Number, Code Number, Signature, Start Time, End Time, Remarks
+    - Columns: No., Chest Number, Signature, Start Time, End Time, Remarks
     - Borders on all cells
     
     Args:
@@ -876,7 +876,7 @@ def export_kalamela_call_sheet(
     
     # Title
     title = f"CSI Madhya Kerala Diocese Youth Movement Kalamela Call Sheet - {district_name}"
-    ws.merge_cells('A1:G1')
+    ws.merge_cells('A1:F1')
     title_cell = ws['A1']
     title_cell.value = title
     title_cell.font = Font(bold=True, size=14)
@@ -893,36 +893,36 @@ def export_kalamela_call_sheet(
     )
     
     # Headers
-    headers = ["No.", "Chest Number", "Code Number", "Signature", "Start Time", "End Time", "Remarks"]
+    headers = ["No.", "Chest Number", "Signature", "Start Time", "End Time", "Remarks"]
     
     # Group events first
     if group_participations:
-        ws.merge_cells(f'A{row_num}:G{row_num}')
+        ws.merge_cells(f'A{row_num}:F{row_num}')
         section_cell = ws[f'A{row_num}']
         section_cell.value = "GROUP EVENTS"
         section_cell.font = Font(bold=True, size=12)
         section_cell.alignment = Alignment(horizontal='center')
-        for col in range(1, 8):
+        for col in range(1, 7):
             ws.cell(row=row_num, column=col).border = thin_border
         row_num += 1
         
         for event_name, teams in group_participations.items():
             # Event name
-            ws.merge_cells(f'A{row_num}:G{row_num}')
+            ws.merge_cells(f'A{row_num}:F{row_num}')
             event_cell = ws[f'A{row_num}']
             event_cell.value = event_name
             event_cell.font = Font(bold=True)
-            for col in range(1, 8):
+            for col in range(1, 7):
                 ws.cell(row=row_num, column=col).border = thin_border
             row_num += 1
             
             for team_name, participants in teams.items():
                 # Team name
-                ws.merge_cells(f'A{row_num}:G{row_num}')
+                ws.merge_cells(f'A{row_num}:F{row_num}')
                 team_cell = ws[f'A{row_num}']
                 team_cell.value = f"Team: {team_name}"
                 team_cell.font = Font(italic=True)
-                for col in range(1, 8):
+                for col in range(1, 7):
                     ws.cell(row=row_num, column=col).border = thin_border
                 row_num += 1
                 
@@ -937,33 +937,32 @@ def export_kalamela_call_sheet(
                 for idx, participant in enumerate(participants, start=1):
                     ws.cell(row=row_num, column=1, value=idx).border = thin_border
                     ws.cell(row=row_num, column=2, value=participant.get('participant_chest_number', '')).border = thin_border
-                    ws.cell(row=row_num, column=3, value=participant.get('participant_id', '')).border = thin_border
+                    ws.cell(row=row_num, column=3, value='').border = thin_border
                     ws.cell(row=row_num, column=4, value='').border = thin_border
                     ws.cell(row=row_num, column=5, value='').border = thin_border
                     ws.cell(row=row_num, column=6, value='').border = thin_border
-                    ws.cell(row=row_num, column=7, value='').border = thin_border
                     row_num += 1
                 
                 row_num += 1  # Empty row between teams
     
     # Individual events
     if individual_participations:
-        ws.merge_cells(f'A{row_num}:G{row_num}')
+        ws.merge_cells(f'A{row_num}:F{row_num}')
         section_cell = ws[f'A{row_num}']
         section_cell.value = "INDIVIDUAL EVENTS"
         section_cell.font = Font(bold=True, size=12)
         section_cell.alignment = Alignment(horizontal='center')
-        for col in range(1, 8):
+        for col in range(1, 7):
             ws.cell(row=row_num, column=col).border = thin_border
         row_num += 1
         
         for event_name, participants in individual_participations.items():
             # Event name
-            ws.merge_cells(f'A{row_num}:G{row_num}')
+            ws.merge_cells(f'A{row_num}:F{row_num}')
             event_cell = ws[f'A{row_num}']
             event_cell.value = event_name
             event_cell.font = Font(bold=True)
-            for col in range(1, 8):
+            for col in range(1, 7):
                 ws.cell(row=row_num, column=col).border = thin_border
             row_num += 1
             
@@ -978,17 +977,16 @@ def export_kalamela_call_sheet(
             for idx, participant in enumerate(participants, start=1):
                 ws.cell(row=row_num, column=1, value=idx).border = thin_border
                 ws.cell(row=row_num, column=2, value=participant.get('participant_chest_number', '')).border = thin_border
-                ws.cell(row=row_num, column=3, value=participant.get('participant_id', '')).border = thin_border
+                ws.cell(row=row_num, column=3, value='').border = thin_border
                 ws.cell(row=row_num, column=4, value='').border = thin_border
                 ws.cell(row=row_num, column=5, value='').border = thin_border
                 ws.cell(row=row_num, column=6, value='').border = thin_border
-                ws.cell(row=row_num, column=7, value='').border = thin_border
                 row_num += 1
             
             row_num += 1  # Empty row between events
     
     # Auto-adjust column widths
-    for col_idx in range(1, 8):
+    for col_idx in range(1, 7):
         ws.column_dimensions[get_column_letter(col_idx)].width = 15
     
     # Save to BytesIO
