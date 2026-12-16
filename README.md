@@ -402,3 +402,11 @@ The React frontend is located at:
 
 This project is proprietary software for CSI Madhya Kerala Diocese Youth Movement.
 
+
+### Infynox deployment access
+
+The CSI Youth backend uses a deployment credential to check a subscription for the complete installation. Existing development and legacy deployments default to `DEPLOYMENT_ACCESS_MODE=off`. Configure `DEPLOYMENT_ACCESS_CONSOLE_URL` as the console origin and `DEPLOYMENT_ACCESS_TOKEN` as the credential issued for this environment. Set `DEPLOYMENT_ACCESS_PROBE_SECRET` to a separate random URL-safe secret of at least 32 characters.
+
+Configure the frontend **runtime** with `CSI_ACCESS_STATUS_URL` set to the backend's private `/internal/deployment-access` URL and `CSI_ACCESS_PROBE_SECRET` set to the same probe secret. Leave neither unset in managed deployments. Confirm the frontend and backend health probes at `/healthz` and `/api/health`.
+
+Set `DEPLOYMENT_MEDIA_ORIGIN` to the public API origin and `DEPLOYMENT_MEDIA_SIGNING_KEY` to an independent random secret of at least 32 characters. Private file downloads then use application links valid for up to five minutes. Roll this out in observation mode first, allow up to 24 hours for previous storage links to expire, and confirm direct legacy origins are guarded or retired. Switch the backend to `enforce` after confirming the subscription and the frontend probe in staging. The product returns 403 on a subscription denial and 503 during an outage after its bounded cached allowance expires.

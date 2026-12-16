@@ -5,7 +5,7 @@ from typing import List, Optional, Dict, Any
 from collections import defaultdict
 from sqlalchemy import select, and_, or_, func, delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased, joinedload
 from fastapi import HTTPException, UploadFile, status
 
 from app.auth.models import (
@@ -568,10 +568,10 @@ async def add_conference_delegate_official(
     
     # Get member's district
     stmt = select(CustomUser).where(CustomUser.id == member.registered_user_id).options(
-        selectinload(CustomUser.unit_name).selectinload(UnitName.district)
+        joinedload(CustomUser.unit_name).joinedload(UnitName.district)
     )
     result = await db.execute(stmt)
-    registered_user = result.scalar_one()
+    registered_user = result.unique().scalar_one()
     
     member_district_id = registered_user.unit_name.clergy_district_id
     

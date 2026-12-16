@@ -10,6 +10,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM python:3.11-slim-bookworm AS runner
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --uid 10001 appuser
 COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 # COPY <dir> ./ flattens contents — must target ./app explicitly.

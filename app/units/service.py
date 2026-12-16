@@ -4,7 +4,7 @@ from datetime import date, datetime
 from typing import List, Optional, Dict, Any
 from sqlalchemy import delete, select, func, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 from fastapi import HTTPException, status
 
 from app.common.datetime_utils import now_ist
@@ -105,12 +105,12 @@ async def get_transfer_destination_units(
             CustomUser.id != user_id,
         )
         .options(
-            selectinload(CustomUser.unit_name).selectinload(UnitName.district)
+            joinedload(CustomUser.unit_name).joinedload(UnitName.district)
         )
         .order_by(CustomUser.username)
     )
     result = await db.execute(stmt)
-    users = list(result.scalars().all())
+    users = list(result.unique().scalars().all())
 
     destinations: List[Dict[str, Any]] = []
     for user in users:

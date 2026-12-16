@@ -9,7 +9,7 @@ from app.common.datetime_utils import now_ist
 
 from sqlalchemy import delete, select, func, update, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 from fastapi import HTTPException, status, UploadFile
 
 from app.auth.models import CustomUser, UnitMembers, UnitName, ClergyDistrict, UserType
@@ -314,7 +314,7 @@ async def list_all_individual_events(
     Returns dict grouped by category.
     """
     stmt = select(IndividualEvent).options(
-        selectinload(IndividualEvent.event_category)
+        joinedload(IndividualEvent.event_category)
     )
     
     # Filter by is_active unless include_inactive is True
@@ -323,22 +323,23 @@ async def list_all_individual_events(
     
     stmt = stmt.order_by(IndividualEvent.category_id, IndividualEvent.name)
     result = await db.execute(stmt)
-    events = list(result.scalars().all())
+    events = list(result.unique().scalars().all())
+
+    count_rows = await db.execute(
+        select(
+            IndividualEventParticipation.individual_event_id,
+            func.count(),
+        )
+        .join(CustomUser, IndividualEventParticipation.added_by_id == CustomUser.id)
+        .where(CustomUser.clergy_district_id == district_id)
+        .group_by(IndividualEventParticipation.individual_event_id)
+    )
+    counts = {event_id: count for event_id, count in count_rows.all()}
     
     event_dict = {}
     
     for event in events:
-        # Count participations from this district
-        stmt_count = select(func.count()).select_from(IndividualEventParticipation).join(
-            CustomUser, IndividualEventParticipation.added_by_id == CustomUser.id
-        ).where(
-            and_(
-                IndividualEventParticipation.individual_event_id == event.id,
-                CustomUser.clergy_district_id == district_id
-            )
-        )
-        result_count = await db.execute(stmt_count)
-        count = result_count.scalar() or 0
+        count = counts.get(event.id, 0)
         
         remaining_slots = max(0, 2 - count)
         
@@ -380,8 +381,8 @@ async def list_all_group_events(
         include_inactive: If True, include inactive events (for admin). Default False.
     """
     stmt = select(GroupEvent).options(
-        selectinload(GroupEvent.registration_fee),
-        selectinload(GroupEvent.event_category)
+        joinedload(GroupEvent.registration_fee),
+        joinedload(GroupEvent.event_category)
     )
     
     # Filter by is_active unless include_inactive is True
@@ -390,28 +391,26 @@ async def list_all_group_events(
     
     stmt = stmt.order_by(GroupEvent.name)
     result = await db.execute(stmt)
-    events = list(result.scalars().all())
+    events = list(result.unique().scalars().all())
+
+    count_rows = await db.execute(
+        select(
+            GroupEventParticipation.group_event_id,
+            func.count(func.distinct(GroupEventParticipation.chest_number)),
+        )
+        .select_from(GroupEventParticipation)
+        .join(UnitMembers, GroupEventParticipation.participant_id == UnitMembers.id)
+        .join(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
+        .join(UnitName, CustomUser.unit_name_id == UnitName.id)
+        .where(UnitName.clergy_district_id == user.clergy_district_id)
+        .group_by(GroupEventParticipation.group_event_id)
+    )
+    counts = {event_id: count for event_id, count in count_rows.all()}
     
     group_events_dict = {}
     
     for event in events:
-        # Count distinct teams (chest numbers) from this district for this event
-        stmt_team_count = select(func.count(func.distinct(GroupEventParticipation.chest_number))).select_from(
-            GroupEventParticipation
-        ).join(
-            UnitMembers, GroupEventParticipation.participant_id == UnitMembers.id
-        ).join(
-            CustomUser, UnitMembers.registered_user_id == CustomUser.id
-        ).join(
-            UnitName, CustomUser.unit_name_id == UnitName.id
-        ).where(
-            and_(
-                GroupEventParticipation.group_event_id == event.id,
-                UnitName.clergy_district_id == user.clergy_district_id
-            )
-        )
-        result_count = await db.execute(stmt_team_count)
-        district_team_count = result_count.scalar() or 0
+        district_team_count = counts.get(event.id, 0)
         
         # Calculate remaining slots (max 2 teams per district)
         max_teams_per_district = 2  # Fixed rule: max 2 teams per district per event
@@ -756,12 +755,12 @@ async def add_individual_participant(
     
     # Get member
     stmt = select(UnitMembers).where(UnitMembers.id == data.participant_id).options(
-        selectinload(UnitMembers.registered_user)
-        .selectinload(CustomUser.unit_name)
-        .selectinload(UnitName.district)
+        joinedload(UnitMembers.registered_user)
+        .joinedload(CustomUser.unit_name)
+        .joinedload(UnitName.district)
     )
     result = await db.execute(stmt)
-    member = result.scalar_one_or_none()
+    member = result.unique().scalar_one_or_none()
     
     if not member:
         raise HTTPException(
@@ -911,12 +910,12 @@ async def add_group_participants(
     
     # Check all members exist and are from same unit
     stmt = select(UnitMembers).where(UnitMembers.id.in_(data.participant_ids)).options(
-        selectinload(UnitMembers.registered_user)
-        .selectinload(CustomUser.unit_name)
-        .selectinload(UnitName.district)
+        joinedload(UnitMembers.registered_user)
+        .joinedload(CustomUser.unit_name)
+        .joinedload(UnitName.district)
     )
     result = await db.execute(stmt)
-    members = list(result.scalars().all())
+    members = list(result.unique().scalars().all())
     
     if len(members) != len(data.participant_ids):
         raise HTTPException(
@@ -1806,9 +1805,11 @@ async def view_all_individual_participants(
     district_id: Optional[int] = None,
 ) -> Dict[str, List[Dict]]:
     """View all individual participants grouped by event."""
+    # One JOIN instead of a selectinload per hop. The DB is remote (~200ms/round trip)
+    # and these are all many-to-one, so the row count stays 1:1 with participations.
     stmt = select(IndividualEventParticipation).options(
-        selectinload(IndividualEventParticipation.individual_event),
-        selectinload(IndividualEventParticipation.participant).selectinload(UnitMembers.registered_user).selectinload(CustomUser.unit_name).selectinload(UnitName.district),
+        joinedload(IndividualEventParticipation.individual_event),
+        joinedload(IndividualEventParticipation.participant).joinedload(UnitMembers.registered_user).joinedload(CustomUser.unit_name).joinedload(UnitName.district),
     ).order_by(IndividualEventParticipation.individual_event_id)
     
     if district_id:
@@ -1817,7 +1818,7 @@ async def view_all_individual_participants(
         ).where(CustomUser.clergy_district_id == district_id)
     
     result = await db.execute(stmt)
-    participations = list(result.scalars().all())
+    participations = list(result.unique().scalars().all())
     
     participation_dict = {}
     
@@ -1848,8 +1849,8 @@ async def view_all_group_participants(
 ) -> Dict[str, Dict[str, List[Dict]]]:
     """View all group participants grouped by event then by team."""
     stmt = select(GroupEventParticipation).options(
-        selectinload(GroupEventParticipation.group_event),
-        selectinload(GroupEventParticipation.participant).selectinload(UnitMembers.registered_user).selectinload(CustomUser.unit_name).selectinload(UnitName.district),
+        joinedload(GroupEventParticipation.group_event),
+        joinedload(GroupEventParticipation.participant).joinedload(UnitMembers.registered_user).joinedload(CustomUser.unit_name).joinedload(UnitName.district),
     ).order_by(GroupEventParticipation.group_event_id, GroupEventParticipation.chest_number)
     
     if district_id:
@@ -1858,7 +1859,7 @@ async def view_all_group_participants(
         ).where(CustomUser.clergy_district_id == district_id)
     
     result = await db.execute(stmt)
-    participations = list(result.scalars().all())
+    participations = list(result.unique().scalars().all())
     
     participation_dict = {}
     
@@ -1931,10 +1932,10 @@ async def calculate_kalaprathibha(
     kalaprathibha = None
     if kalaprathibha_data:
         stmt = select(UnitMembers).where(UnitMembers.name == kalaprathibha_data[0]).options(
-            selectinload(UnitMembers.registered_user).selectinload(CustomUser.unit_name).selectinload(UnitName.district)
+            joinedload(UnitMembers.registered_user).joinedload(CustomUser.unit_name).joinedload(UnitName.district)
         )
         result = await db.execute(stmt)
-        member = result.scalar_one()
+        member = result.unique().scalar_one()
         
         kalaprathibha = {
             "participant_name": member.name,
@@ -1991,10 +1992,10 @@ async def calculate_kalaprathibha(
     kalathilakam = None
     if kalathilakam_data:
         stmt = select(UnitMembers).where(UnitMembers.name == kalathilakam_data[0]).options(
-            selectinload(UnitMembers.registered_user).selectinload(CustomUser.unit_name).selectinload(UnitName.district)
+            joinedload(UnitMembers.registered_user).joinedload(CustomUser.unit_name).joinedload(UnitName.district)
         )
         result = await db.execute(stmt)
-        member = result.scalar_one()
+        member = result.unique().scalar_one()
         
         kalathilakam = {
             "participant_name": member.name,
@@ -2027,21 +2028,26 @@ async def get_district_statistics(
     district_id: int,
 ) -> Dict[str, Any]:
     """Get event statistics for a district."""
-    # Individual events count
-    stmt = select(func.count()).select_from(IndividualEventParticipation).join(
-        CustomUser, IndividualEventParticipation.added_by_id == CustomUser.id
-    ).where(CustomUser.clergy_district_id == district_id)
-    result = await db.execute(stmt)
-    individual_count = result.scalar() or 0
-    
-    # Group events count (distinct teams)
-    stmt = select(func.count(func.distinct(GroupEventParticipation.chest_number))).select_from(
-        GroupEventParticipation
-    ).join(
-        CustomUser, GroupEventParticipation.added_by_id == CustomUser.id
-    ).where(CustomUser.clergy_district_id == district_id)
-    result = await db.execute(stmt)
-    group_count = result.scalar() or 0
+    # Both counts are independent. One round trip; the remote DB is ~200ms away.
+    individual_count_sq = (
+        select(func.count())
+        .select_from(IndividualEventParticipation)
+        .join(CustomUser, IndividualEventParticipation.added_by_id == CustomUser.id)
+        .where(CustomUser.clergy_district_id == district_id)
+        .scalar_subquery()
+    )
+    group_count_sq = (
+        select(func.count(func.distinct(GroupEventParticipation.chest_number)))
+        .select_from(GroupEventParticipation)
+        .join(CustomUser, GroupEventParticipation.added_by_id == CustomUser.id)
+        .where(CustomUser.clergy_district_id == district_id)
+        .scalar_subquery()
+    )
+    individual_count, group_count = (await db.execute(
+        select(individual_count_sq, group_count_sq)
+    )).one()
+    individual_count = individual_count or 0
+    group_count = group_count or 0
     
     fees = await get_fee_config(db)
     individual_amount = individual_count * fees["individual_event_fee"]

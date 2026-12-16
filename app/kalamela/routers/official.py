@@ -1,13 +1,15 @@
 """Kalamela official router - district official functionalities."""
 
+import asyncio
 from datetime import date
 from typing import List, Optional
 
 from app.common.datetime_utils import today_ist
 from fastapi import APIRouter, Depends, HTTPException, Query, status, UploadFile, File
+from fastapi.responses import Response
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, joinedload
 
 from app.common.db import get_async_db
 from app.common.security import get_current_user
@@ -29,6 +31,7 @@ from app.kalamela.schemas import (
     KalamelaPaymentResponse,
 )
 from app.kalamela import service as kalamela_service
+from app.kalamela.print_form import registration_pdf_filename, render_registration_pdf
 from app.kalamela.season import bind_staff_season, use_live_names
 from app.units.registration_cycle_service import (
     get_current_registration_year,
@@ -212,7 +215,7 @@ async def list_district_members(
     ).where(
         UnitName.clergy_district_id == current_user.clergy_district_id
     ).options(
-        selectinload(UnitMembers.registered_user).selectinload(CustomUser.unit_name)
+        contains_eager(UnitMembers.registered_user).contains_eager(CustomUser.unit_name)
     )
     if use_live_names():  # active Kalamela season; closed seasons keep their screens
         current_year = await get_current_registration_year(db)
@@ -761,38 +764,50 @@ async def upload_payment_proof_endpoint(
     return payment
 
 
-# Print
-@router.get("/print", response_model=dict)
-async def print_district_participation(
-    current_user: CustomUser = Depends(get_official_user),
-    db: AsyncSession = Depends(get_async_db),
-):
-    """
-    Formatted view for printing district participation.
-    Similar to preview but optimized for print.
-    """
+async def load_registration_print_data(db: AsyncSession, current_user: CustomUser) -> dict:
     stats = await kalamela_service.get_district_statistics(
         db, current_user.clergy_district_id
     )
-    
     individual_participations = await kalamela_service.view_all_individual_participants(
         db, current_user.clergy_district_id
     )
-    
     group_participations = await kalamela_service.view_all_group_participants(
         db, current_user.clergy_district_id
     )
-    
-    # Get district name
     stmt = select(CustomUser).where(CustomUser.id == current_user.id).options(
-        selectinload(CustomUser.clergy_district)
+        joinedload(CustomUser.clergy_district)
     )
     result = await db.execute(stmt)
-    user_with_district = result.scalar_one()
-    
+    user_with_district = result.unique().scalar_one()
     return {
         "district_name": user_with_district.clergy_district.name,
         **stats,
         "individual_event_participations": individual_participations,
         "group_event_participations": group_participations,
     }
+
+
+# Print
+@router.get("/print", response_model=dict)
+async def print_district_participation(
+    current_user: CustomUser = Depends(get_official_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Formatted view for printing district participation."""
+    return await load_registration_print_data(db, current_user)
+
+
+@router.get("/print.pdf")
+async def download_registration_form(
+    current_user: CustomUser = Depends(get_official_user),
+    db: AsyncSession = Depends(get_async_db),
+):
+    """Production registration PDF. Rendered off the event loop."""
+    data = await load_registration_print_data(db, current_user)
+    pdf = await asyncio.to_thread(render_registration_pdf, data)
+    filename = registration_pdf_filename(data.get("district_name"))
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

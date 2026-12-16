@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload
 
 from app.common.db import get_async_db
 from app.common.exporter import create_official_conference_excel
@@ -40,10 +40,10 @@ async def get_current_official(
     
     # Eagerly load clergy_district relationship
     stmt = select(CustomUser).where(CustomUser.id == current_user.id).options(
-        selectinload(CustomUser.clergy_district)
+        joinedload(CustomUser.clergy_district)
     )
     result = await db.execute(stmt)
-    user_with_relations = result.scalar_one_or_none()
+    user_with_relations = result.unique().scalar_one_or_none()
     
     return user_with_relations if user_with_relations else current_user
 

@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 _OTEL_PROVIDER_READY = False
 
 _SENSITIVE_HEADER_RE = re.compile(
-    r"^(authorization|cookie|set-cookie|x-api-key|x-auth-token)$",
+    r"^(authorization|cookie|set-cookie|x-api-key|x-auth-token|x-deployment-probe)$",
     re.I,
 )
 _BODY_DROP_PATH_RE = re.compile(
@@ -28,6 +28,7 @@ _BODY_DROP_PATH_RE = re.compile(
     re.I,
 )
 _HEALTH_PATH_RE = re.compile(r"^/api/health/?$", re.I)
+_GUARDED_MEDIA_PATH = "/api/files/content"
 
 
 def _request_path(event: dict[str, Any]) -> str:
@@ -50,6 +51,9 @@ def scrub_sentry_event(event: dict[str, Any], hint: dict[str, Any]) -> Optional[
 
     req = event.get("request")
     if isinstance(req, dict):
+        if path.rstrip("/") == _GUARDED_MEDIA_PATH:
+            req.pop("query_string", None)
+            req["url"] = req.get("url", "").partition("?")[0]
         headers = req.get("headers")
         if isinstance(headers, dict):
             req["headers"] = {
@@ -79,8 +83,19 @@ def scrub_sentry_event(event: dict[str, Any], hint: dict[str, Any]) -> Optional[
     return event
 
 
+class GuardedMediaAccessLogFilter(logging.Filter):
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5:
+            path = str(args[2]).partition("?")[0]
+            if path.rstrip("/") == _GUARDED_MEDIA_PATH:
+                record.args = (*args[:2], path, *args[3:])
+        return True
+
+
 def init_telemetry(settings: Settings) -> None:
     """Init OTel TracerProvider (if endpoint set) then Sentry/Urgentry (if DSN set)."""
+    logging.getLogger("uvicorn.access").addFilter(GuardedMediaAccessLogFilter())
     _init_otel(settings)
     _init_sentry(settings)
 
@@ -129,7 +144,7 @@ def instrument_fastapi_app(app: Any) -> None:
     try:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-        FastAPIInstrumentor.instrument_app(app, excluded_urls="health,/api/health")
+        FastAPIInstrumentor.instrument_app(app, excluded_urls="health,/api/health,/api/files/content,/internal/deployment-access")
     except Exception:
         logger.exception("Failed to instrument FastAPI for OTel")
 

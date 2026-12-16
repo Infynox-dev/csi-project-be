@@ -2,6 +2,8 @@
 
 import uuid
 import logging
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
 from pathlib import Path
 from typing import Tuple
 from functools import lru_cache
@@ -10,6 +12,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from fastapi import HTTPException, UploadFile, status
+from jose import jwt
 
 from app.common.config import get_settings
 
@@ -169,6 +172,18 @@ def get_file_url(object_key: str, expires_in: int = 3600) -> str:
     Returns:
         Pre-signed URL string
     """
+    if settings.deployment_media_signing_key and settings.deployment_media_origin:
+        token = jwt.encode(
+            {
+                "key": object_key,
+                "aud": "csi-youth-media",
+                "exp": datetime.now(timezone.utc) + timedelta(seconds=min(expires_in, 300)),
+            },
+            settings.deployment_media_signing_key.get_secret_value(),
+            algorithm="HS256",
+        )
+        origin = settings.deployment_media_origin.rstrip("/")
+        return f"{origin}/api/files/content?{urlencode({'token': token})}"
     try:
         s3_client = get_s3_client()
         url = s3_client.generate_presigned_url(

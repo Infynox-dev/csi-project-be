@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Response, UploadF
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, func, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, joinedload, selectinload
 
 from app.common.db import get_async_db
 from app.common.security import get_current_user
@@ -696,18 +696,18 @@ async def admin_home(
 ):
     """Admin dashboard with all events."""
     stmt_ind = select(IndividualEvent).options(
-        selectinload(IndividualEvent.event_category),
-        selectinload(IndividualEvent.registration_fee)
+        joinedload(IndividualEvent.event_category),
+        joinedload(IndividualEvent.registration_fee)
     ).order_by(IndividualEvent.name)
     result_ind = await db.execute(stmt_ind)
-    individual_events = list(result_ind.scalars().all())
+    individual_events = list(result_ind.unique().scalars().all())
     
     stmt_grp = select(GroupEvent).options(
-        selectinload(GroupEvent.registration_fee),
-        selectinload(GroupEvent.event_category)
+        joinedload(GroupEvent.registration_fee),
+        joinedload(GroupEvent.event_category)
     ).order_by(GroupEvent.name)
     result_grp = await db.execute(stmt_grp)
-    group_events = list(result_grp.scalars().all())
+    group_events = list(result_grp.unique().scalars().all())
     
     # Convert to dicts for serialization
     individual_events_list = [
@@ -761,10 +761,10 @@ async def list_all_units(
 ):
     """List all units with district information."""
     stmt = select(UnitName).options(
-        selectinload(UnitName.district)
+        joinedload(UnitName.district)
     ).order_by(UnitName.clergy_district_id, UnitName.name)
     result = await db.execute(stmt)
-    units = list(result.scalars().all())
+    units = list(result.unique().scalars().all())
     
     return [
         {
@@ -807,7 +807,7 @@ async def view_unit_members(
             members_in_current_season(current_year),
         )
         .options(
-            selectinload(UnitMembers.registered_user),
+            contains_eager(UnitMembers.registered_user),
             *MEMBER_RESIDENCE_LOAD_OPTIONS,
         )
     )
@@ -1335,17 +1335,17 @@ async def view_events_preview(
     
     # Get all events with category and registration fee info
     stmt = select(IndividualEvent).options(
-        selectinload(IndividualEvent.event_category),
-        selectinload(IndividualEvent.registration_fee)
+        joinedload(IndividualEvent.event_category),
+        joinedload(IndividualEvent.registration_fee)
     )
     result = await db.execute(stmt)
-    individual_events = list(result.scalars().all())
+    individual_events = list(result.unique().scalars().all())
     
     stmt = select(GroupEvent).options(
-        selectinload(GroupEvent.registration_fee)
+        joinedload(GroupEvent.registration_fee)
     )
     result = await db.execute(stmt)
-    group_events = list(result.scalars().all())
+    group_events = list(result.unique().scalars().all())
     
     # Get participation data
     individual_participations = await kalamela_service.view_all_individual_participants(db, district_id)
@@ -1444,10 +1444,10 @@ async def list_all_payments(
 ):
     """List all payments with district info."""
     stmt = select(KalamelaPayments).options(
-        selectinload(KalamelaPayments.paid_by).selectinload(CustomUser.clergy_district)
+        joinedload(KalamelaPayments.paid_by).joinedload(CustomUser.clergy_district)
     ).order_by(KalamelaPayments.created_on.desc())
     result = await db.execute(stmt)
-    payments = list(result.scalars().all())
+    payments = list(result.unique().scalars().all())
     
     return [
         KalamelaPaymentAdminResponse(
@@ -1514,11 +1514,14 @@ async def get_individual_candidates_by_id(
     stmt = select(IndividualEventParticipation).where(
         IndividualEventParticipation.individual_event_id == event_id
     ).options(
-        selectinload(IndividualEventParticipation.individual_event),
-        selectinload(IndividualEventParticipation.participant)
+        joinedload(IndividualEventParticipation.individual_event),
+        joinedload(IndividualEventParticipation.participant)
+        .joinedload(UnitMembers.registered_user)
+        .joinedload(CustomUser.unit_name)
+        .joinedload(UnitName.district),
     ).order_by(IndividualEventParticipation.chest_number)
     result = await db.execute(stmt)
-    participations = list(result.scalars().all())
+    participations = list(result.unique().scalars().all())
     
     return [
         {
@@ -1543,11 +1546,14 @@ async def get_individual_candidates(
         IndividualEvent,
         IndividualEventParticipation.individual_event_id == IndividualEvent.id
     ).where(IndividualEvent.name == event_name).options(
-        selectinload(IndividualEventParticipation.individual_event),
-        selectinload(IndividualEventParticipation.participant)
+        contains_eager(IndividualEventParticipation.individual_event),
+        joinedload(IndividualEventParticipation.participant)
+        .joinedload(UnitMembers.registered_user)
+        .joinedload(CustomUser.unit_name)
+        .joinedload(UnitName.district),
     ).order_by(IndividualEventParticipation.chest_number)
     result = await db.execute(stmt)
-    participations = list(result.scalars().all())
+    participations = list(result.unique().scalars().all())
     
     return [
         {
@@ -1972,13 +1978,13 @@ async def get_scores_for_event(
         IndividualEvent,
         IndividualEventParticipation.individual_event_id == IndividualEvent.id
     ).where(IndividualEvent.name == event_name).options(
-        selectinload(IndividualEventScoreCard.participation),
-        selectinload(IndividualEventScoreCard.participant).selectinload(
+        joinedload(IndividualEventScoreCard.participation),
+        joinedload(IndividualEventScoreCard.participant).joinedload(
             UnitMembers.registered_user
-        ).selectinload(CustomUser.unit_name).selectinload(UnitName.district)
+        ).joinedload(CustomUser.unit_name).joinedload(UnitName.district)
     ).order_by(IndividualEventScoreCard.total_points.desc())
     result = await db.execute(stmt)
-    scores = list(result.scalars().all())
+    scores = list(result.unique().scalars().all())
     
     return {
         "event_name": event_name,
@@ -2304,22 +2310,27 @@ async def export_results(
     result = await db.execute(stmt)
     individual_events = list(result.scalars().all())
     
-    # Get all results for each individual event
+    score_stmt = (
+        select(IndividualEventScoreCard)
+        .join(
+            IndividualEventParticipation,
+            IndividualEventScoreCard.event_participation_id == IndividualEventParticipation.id,
+        )
+        .options(
+            contains_eager(IndividualEventScoreCard.participation),
+            joinedload(IndividualEventScoreCard.participant)
+            .joinedload(UnitMembers.registered_user)
+            .joinedload(CustomUser.unit_name),
+        )
+        .order_by(IndividualEventScoreCard.total_points.desc())
+    )
+    scores_by_event = {}
+    for score in (await db.execute(score_stmt)).unique().scalars().all():
+        scores_by_event.setdefault(score.participation.individual_event_id, []).append(score)
+
     individual_results = {}
     for event in individual_events:
-        stmt = select(IndividualEventScoreCard).join(
-            IndividualEventParticipation,
-            IndividualEventScoreCard.event_participation_id == IndividualEventParticipation.id
-        ).where(
-            IndividualEventParticipation.individual_event_id == event.id
-        ).options(
-            selectinload(IndividualEventScoreCard.participant).selectinload(
-                UnitMembers.registered_user
-            ).selectinload(CustomUser.unit_name),
-            selectinload(IndividualEventScoreCard.participation),
-        ).order_by(IndividualEventScoreCard.total_points.desc())
-        result = await db.execute(stmt)
-        all_scores = list(result.scalars().all())
+        all_scores = scores_by_event.get(event.id, [])
         
         if all_scores:
             individual_results[event.name] = [
@@ -2487,11 +2498,28 @@ async def list_schedules(
     stmt = stmt.order_by(EventSchedule.start_time)
     result = await db.execute(stmt)
     schedules = list(result.scalars().all())
+
+    ind_ids = {s.event_id for s in schedules if s.event_type == EventType.INDIVIDUAL}
+    grp_ids = {s.event_id for s in schedules if s.event_type != EventType.INDIVIDUAL}
+    ind_names = dict(
+        (await db.execute(
+            select(IndividualEvent.id, IndividualEvent.name).where(IndividualEvent.id.in_(ind_ids))
+        )).all()
+    ) if ind_ids else {}
+    grp_names = dict(
+        (await db.execute(
+            select(GroupEvent.id, GroupEvent.name).where(GroupEvent.id.in_(grp_ids))
+        )).all()
+    ) if grp_ids else {}
     
     # Enrich with event names
     responses = []
     for schedule in schedules:
-        event_name = await kalamela_service.get_event_name(db, schedule.event_id, schedule.event_type)
+        event_name = (
+            ind_names.get(schedule.event_id)
+            if schedule.event_type == EventType.INDIVIDUAL
+            else grp_names.get(schedule.event_id)
+        )
         responses.append(
             EventScheduleResponse(
                 id=schedule.id,
@@ -2701,19 +2729,19 @@ async def get_events_with_schedules(
     """Get all events (individual and group) with their schedules."""
     # Get all individual events
     stmt_ind = select(IndividualEvent).options(
-        selectinload(IndividualEvent.event_category),
-        selectinload(IndividualEvent.registration_fee)
+        joinedload(IndividualEvent.event_category),
+        joinedload(IndividualEvent.registration_fee)
     ).order_by(IndividualEvent.name)
     result_ind = await db.execute(stmt_ind)
-    individual_events = list(result_ind.scalars().all())
+    individual_events = list(result_ind.unique().scalars().all())
     
     # Get all group events
     stmt_grp = select(GroupEvent).options(
-        selectinload(GroupEvent.registration_fee),
-        selectinload(GroupEvent.event_category)
+        joinedload(GroupEvent.registration_fee),
+        joinedload(GroupEvent.event_category)
     ).order_by(GroupEvent.name)
     result_grp = await db.execute(stmt_grp)
-    group_events = list(result_grp.scalars().all())
+    group_events = list(result_grp.unique().scalars().all())
     
     # Get all schedules
     stmt_schedules = select(EventSchedule).order_by(EventSchedule.start_time)
@@ -2721,12 +2749,18 @@ async def get_events_with_schedules(
     all_schedules = list(result_schedules.scalars().all())
     
     # Group schedules by event
+    ind_names = {event.id: event.name for event in individual_events}
+    grp_names = {event.id: event.name for event in group_events}
     schedules_by_event = {}
     for schedule in all_schedules:
         key = (schedule.event_id, schedule.event_type)
         if key not in schedules_by_event:
             schedules_by_event[key] = []
-        event_name = await kalamela_service.get_event_name(db, schedule.event_id, schedule.event_type)
+        event_name = (
+            ind_names.get(schedule.event_id)
+            if schedule.event_type == EventType.INDIVIDUAL
+            else grp_names.get(schedule.event_id)
+        )
         schedules_by_event[key].append(
             EventScheduleResponse(
                 id=schedule.id,

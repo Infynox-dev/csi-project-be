@@ -1,4 +1,7 @@
 from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlsplit
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List, Optional
 
@@ -48,6 +51,30 @@ class Settings(BaseSettings):
     storage_region: str = ""
     # Legacy B2 key layout, kept so existing DB object keys resolve
     storage_key_prefix: str = "csi_youth_"
+
+    # Infynox deployment subscription. Off preserves existing local and legacy flows.
+    deployment_access_mode: Literal["off", "observe", "enforce"] = "off"
+    deployment_access_console_url: str = ""
+    deployment_access_token: SecretStr | None = None
+    deployment_access_probe_secret: SecretStr | None = None
+    deployment_media_signing_key: SecretStr | None = None
+    deployment_media_origin: str = ""
+
+    @model_validator(mode="after")
+    def validate_deployment_access_settings(self):
+        if self.deployment_access_mode != "off":
+            if not self.deployment_access_console_url or not self.deployment_access_token:
+                raise ValueError("Deployment access requires a console URL and deployment token")
+            if not self.deployment_access_probe_secret:
+                raise ValueError("Deployment access requires a private probe secret")
+
+        if self.deployment_access_mode == "enforce" or self.deployment_media_origin or self.deployment_media_signing_key:
+            media_origin = urlsplit(self.deployment_media_origin)
+            if media_origin.scheme not in {"http", "https"} or not media_origin.netloc or media_origin.path not in {"", "/"}:
+                raise ValueError("Guarded deployment media requires an API origin without a path")
+            if not self.deployment_media_signing_key or len(self.deployment_media_signing_key.get_secret_value()) < 32:
+                raise ValueError("Guarded deployment media requires a signing key of at least 32 characters")
+        return self
 
     # Pagination defaults
     default_page_size: int = 50

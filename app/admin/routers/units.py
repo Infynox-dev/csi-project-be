@@ -6,7 +6,7 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, func, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from app.common.datetime_utils import format_timestamp_ist, now_ist
 
@@ -2329,11 +2329,11 @@ async def view_unit_details(
 ):
     """View individual unit details."""
     stmt = select(CustomUser).where(CustomUser.id == unit_id).options(
-        selectinload(CustomUser.unit_name).selectinload(UnitName.district),
-        selectinload(CustomUser.clergy_district),
+        joinedload(CustomUser.unit_name).joinedload(UnitName.district),
+        joinedload(CustomUser.clergy_district),
     )
     result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
+    user = result.unique().scalar_one_or_none()
     
     if not user:
         raise HTTPException(

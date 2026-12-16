@@ -5,7 +5,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, selectinload
 
 from app.common.db import get_async_db
 from app.common.exporter import create_conference_excel, create_payment_info_excel
@@ -298,7 +298,7 @@ async def view_district_members(
         select(UnitMembers)
         .join(CustomUser, UnitMembers.registered_user_id == CustomUser.id)
         .options(
-            selectinload(UnitMembers.registered_user).selectinload(CustomUser.unit_name),
+            contains_eager(UnitMembers.registered_user).selectinload(CustomUser.unit_name),
             *MEMBER_RESIDENCE_LOAD_OPTIONS,
         )
         .where(

@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 
 from app.common import file_router
+from app.common.deployment_access import DeploymentAccess, DeploymentAccessMiddleware
 from app.auth import router as auth_router
 from app.units.routers import user as units_user
 from app.conference.routers import official as conference_official, public as conference_public
@@ -26,6 +27,7 @@ instrument_fastapi_app(app)
 
 # Compress responses >= 1 KB (covers JSON list payloads)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(DeploymentAccessMiddleware, access=DeploymentAccess(settings))
 
 app.add_middleware(
     CORSMiddleware,
@@ -71,7 +73,76 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
+def _local_db_tunnel_command(key: str) -> list[str]:
+    """Laptop SSH forward to OCI staging Postgres. Called only from `__main__`."""
+    import shlex
+
+    jump = (
+        "ssh -W %h:%p -o BatchMode=yes -o IdentitiesOnly=yes "
+        f"-i {shlex.quote(key)} ubuntu@150.136.177.184"
+    )
+    return [
+        "ssh",
+        "-f",
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-i",
+        key,
+        "-o",
+        f"ProxyCommand={jump}",
+        "-L",
+        "5433:127.0.0.1:5432",
+        "ubuntu@10.0.1.91",
+    ]
+
+
+def _tcp_open(host: str, port: int) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=0.2):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_local_db_tunnel() -> None:
+    """Open 127.0.0.1:5433 if it is down. Leave an existing tunnel alone."""
+    import os
+    import subprocess
+    import time
+
+    host, port = "127.0.0.1", 5433
+    if _tcp_open(host, port):
+        print(f"OCI DB tunnel already listening on {host}:{port}", flush=True)
+        return
+    key = os.path.expanduser("~/.ssh/oci_prod")
+    if not os.path.isfile(key):
+        raise SystemExit(f"OCI DB tunnel needs SSH key {key}")
+    cmd = _local_db_tunnel_command(key)
+    assert cmd[:3] == ["ssh", "-f", "-N"] and cmd[-1] == "ubuntu@10.0.1.91"
+    assert "5433:127.0.0.1:5432" in cmd and any("150.136.177.184" in part for part in cmd)
+    print(f"Opening OCI DB tunnel on {host}:{port}", flush=True)
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        raise SystemExit(f"OCI DB tunnel failed (ssh exit {proc.returncode})")
+    for _ in range(50):
+        if _tcp_open(host, port):
+            return
+        time.sleep(0.1)
+    raise SystemExit(f"OCI DB tunnel did not open {host}:{port}")
+
+
 if __name__ == "__main__":
+    # Coolify starts `uvicorn main:app` and never enters this block.
     import uvicorn
 
+    _ensure_local_db_tunnel()
     uvicorn.run("main:app", host="127.0.0.1", port=7000, reload=True)

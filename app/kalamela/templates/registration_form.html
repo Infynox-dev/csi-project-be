@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Kalamela Registration Form</title>
+  <style>
+    @page {
+      size: A4;
+      margin: 16mm 14mm 16mm 14mm;
+      @bottom-center {
+        content: "Page " counter(page) " of " counter(pages);
+        font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
+        font-size: 9pt;
+        color: #333;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      font-family: "Liberation Sans", "DejaVu Sans", sans-serif;
+      font-size: 10.5pt;
+      line-height: 1.35;
+      color: #111;
+      margin: 0;
+    }
+
+    h1 {
+      font-size: 16pt;
+      text-align: center;
+      margin: 0 0 1mm;
+    }
+
+    .subtitle, .form-name {
+      text-align: center;
+      margin: 0;
+    }
+
+    .subtitle { font-size: 12pt; }
+    .form-name { font-size: 11pt; margin-bottom: 5mm; }
+
+    .meta {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 0 0 6mm;
+    }
+
+    .meta th, .meta td {
+      border: 0.3pt solid #333;
+      padding: 1.6mm 2.2mm;
+      text-align: left;
+    }
+
+    .meta th {
+      width: 38%;
+      background: #f2f2f2;
+      font-weight: 600;
+    }
+
+    h2 {
+      font-size: 12pt;
+      margin: 5mm 0 2mm;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    h3 {
+      font-size: 11pt;
+      margin: 3mm 0 1.5mm;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    table.grid {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 0 0 4mm;
+    }
+
+    table.grid th, table.grid td {
+      border: 0.3pt solid #333;
+      padding: 1.3mm 2mm;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    table.grid th {
+      background: #eee;
+      font-weight: 600;
+    }
+
+    table.grid thead {
+      display: table-header-group;
+    }
+
+    table.grid tr, .sign, h2, h3 {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .sign {
+      width: 100%;
+      margin-top: 12mm;
+      border-collapse: collapse;
+    }
+
+    .sign td {
+      width: 50%;
+      vertical-align: top;
+      padding-right: 10mm;
+    }
+
+    .line {
+      margin-top: 12mm;
+      border-bottom: 0.4pt solid #111;
+      width: 80%;
+    }
+
+    .foot {
+      margin-top: 8mm;
+      font-size: 9pt;
+      color: #333;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <h1>CSI Madhya Kerala Diocese</h1>
+  <p class="subtitle">Youth Movement</p>
+  <p class="form-name">Kalamela Registration Form</p>
+
+  <table class="meta">
+    <tr>
+      <th>Clergy District</th>
+      <td>{{ district_name }}</td>
+    </tr>
+    {% if payment_date %}
+    <tr>
+      <th>Payment Date</th>
+      <td>{{ payment_date }}</td>
+    </tr>
+    {% endif %}
+    <tr>
+      <th>Total Amount Paid</th>
+      <td>Rs.{{ total_paid }}</td>
+    </tr>
+  </table>
+
+  {% if individual_events %}
+  <h2>Individual Event Registrations</h2>
+  {% for event in individual_events %}
+  <h3>{{ loop.index }}. {{ event.name }}</h3>
+  <table class="grid">
+    <thead>
+      <tr>
+        <th>Sl. No.</th>
+        <th>Chest Number</th>
+        <th>Participant Name</th>
+        <th>Unit</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for person in event.participants %}
+      <tr>
+        <td>{{ loop.index }}</td>
+        <td>{{ person.chest_number }}</td>
+        <td>{{ person.name }}</td>
+        <td>{{ person.unit }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endfor %}
+  {% endif %}
+
+  {% if group_events %}
+  <h2>Group Event Registrations</h2>
+  {% for event in group_events %}
+  <h3>{{ loop.index }}. {{ event.name }}</h3>
+  {% for team in event.teams %}
+  <p><strong>{{ team.unit_name }}</strong> — Chest Number: {{ team.chest_number }}</p>
+  <table class="grid">
+    <thead>
+      <tr>
+        <th>Sl. No.</th>
+        <th>Participant Name</th>
+        <th>Chest Number</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for member in team.members %}
+      <tr>
+        <td>{{ loop.index }}</td>
+        <td>{{ member.name }}</td>
+        <td>{{ member.chest_number }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endfor %}
+  {% endfor %}
+  {% endif %}
+
+  <table class="sign">
+    <tr>
+      <td>
+        Unit President Signature
+        <div class="line"></div>
+      </td>
+      <td>
+        Date
+        <div class="line"></div>
+      </td>
+    </tr>
+  </table>
+
+  <p class="foot">
+    Generated on: {{ generated_on }}<br>
+    For official use only — CSI Madhya Kerala Diocese Youth Movement
+  </p>
+</body>
+</html>

@@ -4,7 +4,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy import select, func, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import contains_eager, joinedload
 
 from app.common.db import get_async_db
 from app.auth.models import UnitMembers, UnitName, ClergyDistrict, CustomUser
@@ -37,25 +37,22 @@ async def public_home(db: AsyncSession = Depends(get_async_db)):
     - Total participants
     - Featured information
     """
-    # Count events
-    stmt = select(func.count()).select_from(IndividualEvent)
-    result = await db.execute(stmt)
-    individual_event_count = result.scalar() or 0
-    
-    stmt = select(func.count()).select_from(GroupEvent)
-    result = await db.execute(stmt)
-    group_event_count = result.scalar() or 0
-    
-    # Count participants
-    stmt = select(func.count()).select_from(IndividualEventParticipation)
-    result = await db.execute(stmt)
-    individual_participant_count = result.scalar() or 0
-    
-    stmt = select(func.count(func.distinct(GroupEventParticipation.chest_number))).select_from(
-        GroupEventParticipation
-    )
-    result = await db.execute(stmt)
-    group_team_count = result.scalar() or 0
+    individual_event_count, group_event_count, individual_participant_count, group_team_count = (
+        await db.execute(
+            select(
+                select(func.count()).select_from(IndividualEvent).scalar_subquery(),
+                select(func.count()).select_from(GroupEvent).scalar_subquery(),
+                select(func.count()).select_from(IndividualEventParticipation).scalar_subquery(),
+                select(func.count(func.distinct(GroupEventParticipation.chest_number)))
+                .select_from(GroupEventParticipation)
+                .scalar_subquery(),
+            )
+        )
+    ).one()
+    individual_event_count = individual_event_count or 0
+    group_event_count = group_event_count or 0
+    individual_participant_count = individual_participant_count or 0
+    group_team_count = group_team_count or 0
     
     return {
         "total_individual_events": individual_event_count,
@@ -79,25 +76,25 @@ async def find_participant_by_chest_number(
     stmt = select(IndividualEventParticipation).where(
         IndividualEventParticipation.chest_number.like(f"%{chest_number}%")
     ).options(
-        selectinload(IndividualEventParticipation.individual_event),
-        selectinload(IndividualEventParticipation.participant).selectinload(
+        joinedload(IndividualEventParticipation.individual_event),
+        joinedload(IndividualEventParticipation.participant).joinedload(
             UnitMembers.registered_user
-        ).selectinload(CustomUser.unit_name).selectinload(UnitName.district),
+        ).joinedload(CustomUser.unit_name).joinedload(UnitName.district),
     )
     result = await db.execute(stmt)
-    individual_participations = list(result.scalars().all())
+    individual_participations = list(result.unique().scalars().all())
     
     # Search in group participations
     stmt = select(GroupEventParticipation).where(
         GroupEventParticipation.chest_number == chest_number
     ).options(
-        selectinload(GroupEventParticipation.group_event),
-        selectinload(GroupEventParticipation.participant).selectinload(
+        joinedload(GroupEventParticipation.group_event),
+        joinedload(GroupEventParticipation.participant).joinedload(
             UnitMembers.registered_user
-        ).selectinload(CustomUser.unit_name).selectinload(UnitName.district),
+        ).joinedload(CustomUser.unit_name).joinedload(UnitName.district),
     )
     result = await db.execute(stmt)
-    group_participations = list(result.scalars().all())
+    group_participations = list(result.unique().scalars().all())
     
     if not individual_participations and not group_participations:
         raise HTTPException(
@@ -105,14 +102,33 @@ async def find_participant_by_chest_number(
             detail="No participant found with this chest number"
         )
     
-    # Get scores for individual participations
+    # One lookup for every matched row. scalar_one_or_none still runs if a
+    # participation somehow has two score cards, which is the old failure.
+    score_by_participation = {}
+    if individual_participations:
+        score_rows = (
+            await db.execute(
+                select(IndividualEventScoreCard).where(
+                    IndividualEventScoreCard.event_participation_id.in_(
+                        [p.id for p in individual_participations]
+                    )
+                )
+            )
+        ).scalars().all()
+        for score in score_rows:
+            if score.event_participation_id in score_by_participation:
+                (
+                    await db.execute(
+                        select(IndividualEventScoreCard).where(
+                            IndividualEventScoreCard.event_participation_id == score.event_participation_id
+                        )
+                    )
+                ).scalar_one_or_none()
+            score_by_participation[score.event_participation_id] = score
+
     individual_scores = []
     for p in individual_participations:
-        stmt = select(IndividualEventScoreCard).where(
-            IndividualEventScoreCard.event_participation_id == p.id
-        )
-        result = await db.execute(stmt)
-        score = result.scalar_one_or_none()
+        score = score_by_participation.get(p.id)
         
         fields = entry_fields(p)
         individual_scores.append({
@@ -126,14 +142,17 @@ async def find_participant_by_chest_number(
             "awarded_mark": score.awarded_mark if score else None,
         })
     
-    # Get scores for group participations
+    group_score = None
+    if group_participations:
+        group_score = (
+            await db.execute(
+                select(GroupEventScoreCard).where(GroupEventScoreCard.chest_number == chest_number)
+            )
+        ).scalar_one_or_none()
+
     group_scores = []
     for p in group_participations:
-        stmt = select(GroupEventScoreCard).where(
-            GroupEventScoreCard.chest_number == chest_number
-        )
-        result = await db.execute(stmt)
-        score = result.scalar_one_or_none()
+        score = group_score
         
         fields = entry_fields(p)
         group_scores.append({
@@ -164,23 +183,31 @@ async def get_top_results(db: AsyncSession = Depends(get_async_db)):
     result = await db.execute(stmt)
     individual_events = list(result.scalars().all())
     
+    score_stmt = (
+        select(IndividualEventScoreCard)
+        .join(
+            IndividualEventParticipation,
+            IndividualEventScoreCard.event_participation_id == IndividualEventParticipation.id,
+        )
+        .options(
+            contains_eager(IndividualEventScoreCard.participation),
+            joinedload(IndividualEventScoreCard.participant)
+            .joinedload(UnitMembers.registered_user)
+            .joinedload(CustomUser.unit_name)
+            .joinedload(UnitName.district),
+        )
+        .order_by(IndividualEventScoreCard.total_points.desc())
+    )
+    scores_by_event = {}
+    for score in (await db.execute(score_stmt)).unique().scalars().all():
+        bucket = scores_by_event.setdefault(score.participation.individual_event_id, [])
+        if len(bucket) < 3:
+            bucket.append(score)
+
     individual_results = {}
     
     for event in individual_events:
-        # Get top 3 scores for this event
-        stmt = select(IndividualEventScoreCard).join(
-            IndividualEventParticipation,
-            IndividualEventScoreCard.event_participation_id == IndividualEventParticipation.id
-        ).where(
-            IndividualEventParticipation.individual_event_id == event.id
-        ).options(
-            selectinload(IndividualEventScoreCard.participant).selectinload(
-                UnitMembers.registered_user
-            ).selectinload(CustomUser.unit_name).selectinload(UnitName.district),
-            selectinload(IndividualEventScoreCard.participation),
-        ).order_by(IndividualEventScoreCard.total_points.desc()).limit(3)
-        result = await db.execute(stmt)
-        top_scores = list(result.scalars().all())
+        top_scores = scores_by_event.get(event.id, [])
         
         if top_scores:
             individual_results[event.name] = [
@@ -215,15 +242,20 @@ async def get_top_results(db: AsyncSession = Depends(get_async_db)):
     result = await db.execute(stmt)
     group_events = list(result.scalars().all())
     
+    group_scores_by_name = {}
+    for score in (
+        await db.execute(
+            select(GroupEventScoreCard).order_by(GroupEventScoreCard.total_points.desc())
+        )
+    ).scalars().all():
+        bucket = group_scores_by_name.setdefault(score.event_name, [])
+        if len(bucket) < 3:
+            bucket.append(score)
+
     group_results = {}
     
     for event in group_events:
-        # Get top 3 scores for this event
-        stmt = select(GroupEventScoreCard).where(
-            GroupEventScoreCard.event_name == event.name
-        ).order_by(GroupEventScoreCard.total_points.desc()).limit(3)
-        result = await db.execute(stmt)
-        top_scores = list(result.scalars().all())
+        top_scores = group_scores_by_name.get(event.name, [])
         
         if top_scores:
             group_results[event.name] = [
