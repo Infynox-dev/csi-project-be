@@ -48,4 +48,4 @@ def test_registration_pdf_prints_district_rows_and_page_numbers():
     assert "GS-3" in text
     assert "Page 1 of" in text
     assert "Page 2 of" in text
-    assert "Unit President Signature" in text
+    assert "District Chairman Signature" in text
