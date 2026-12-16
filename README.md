@@ -238,17 +238,12 @@ GET /api/health
 
 ### Supported Databases
 
-- **PostgreSQL** (recommended for production)
-- **Neon Serverless PostgreSQL** (recommended for Vercel deployment)
+- **PostgreSQL** on the OCI server
 
 ### Connection String Format
 
 ```
-# Local PostgreSQL
 postgresql+psycopg://user:password@localhost:5432/database_name
-
-# Neon Pooled Connection (recommended for serverless)
-postgresql+psycopg://user:password@ep-xxx-pooler.region.aws.neon.tech/database_name?sslmode=require
 ```
 
 ### Running Migrations
@@ -295,25 +290,7 @@ The application includes several performance optimizations:
 
 ## 🚢 Deployment
 
-### Vercel Deployment
-
-The application is configured for Vercel serverless deployment.
-
-1. **vercel.json** configuration is included
-2. Use Neon pooled connection for database
-3. Set environment variables in Vercel dashboard
-
-### Environment Variables for Production
-
-```env
-DATABASE_URL=postgresql+psycopg://user:pass@ep-xxx-pooler.region.aws.neon.tech/db?sslmode=require
-SECRET_KEY=your-production-secret-key
-DEBUG=false
-ACCESS_TOKEN_EXPIRE_MINUTES=15
-REFRESH_TOKEN_EXPIRE_DAYS=7
-B2_KEY_ID=your-b2-key-id
-B2_APPLICATION_KEY=your-b2-application-key
-```
+The API runs in Docker on the OCI server. Postgres runs on that same server. Set `DATABASE_URL`, `SECRET_KEY`, and the storage keys in the server environment.
 
 ---
 
@@ -365,14 +342,8 @@ This allows seamless migration from the original Django application.
 Allowed origins:
 - `http://localhost:3000` (local development)
 - `http://127.0.0.1:3000` (local development)
-- `https://csi-webapp-fe.vercel.app` (production frontend)
-
-### Frontend Repository
-
-The React frontend is located at:
-```
-/csi_frontend/csi-webapp-fe/
-```
+- `https://csimkdyouth.infynox.net` (production frontend)
+- `https://staging-csimkdyouth.infynox.net` (staging frontend)
 
 ---
 

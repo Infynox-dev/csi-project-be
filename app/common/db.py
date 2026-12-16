@@ -1,11 +1,7 @@
-"""Database configuration with lazy initialization for serverless environments.
+"""Database configuration.
 
-This module implements lazy database connection initialization to reduce cold start
-times on Vercel serverless functions. Connections are only established when first
-needed, not at module import time.
-
-Local development uses a connection pool (remote Neon/Postgres is slow per connect).
-Set DATABASE_USE_NULL_POOL=1 to force NullPool (serverless-style).
+Connections are created on first use. The OCI server uses a connection pool.
+Set DATABASE_USE_NULL_POOL=1 to open a new connection per request.
 """
 
 from __future__ import annotations
@@ -39,13 +35,8 @@ def _normalize_async_database_url(url: str) -> str:
 
 
 def _use_null_pool() -> bool:
-    """NullPool only for true serverless; pooled connections for local/long-running."""
-    flag = os.getenv("DATABASE_USE_NULL_POOL", "").lower()
-    if flag in ("1", "true", "yes"):
-        return True
-    if flag in ("0", "false", "no"):
-        return False
-    return bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+    """Pooled connections on the long-running server. NullPool only when asked."""
+    return os.getenv("DATABASE_USE_NULL_POOL", "").lower() in ("1", "true", "yes")
 
 
 def _engine_kwargs(*, async_engine: bool) -> dict:

@@ -146,7 +146,7 @@ class DeploymentAccessMiddleware:
             if message["type"] == "http.response.start":
                 headers = [
                     (key, value) for key, value in message.get("headers", [])
-                    if key.lower() not in {b"cache-control", b"cdn-cache-control", b"vercel-cdn-cache-control"}
+                    if key.lower() not in {b"cache-control", b"cdn-cache-control"}
                 ]
                 headers.extend([(b"cache-control", b"private, no-store"), (b"cdn-cache-control", b"no-store")])
                 message = {**message, "headers": headers}

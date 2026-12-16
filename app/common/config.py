@@ -19,18 +19,7 @@ class Settings(BaseSettings):
     app_name: str = "CSI Kalamela FastAPI"
     debug: bool = False
     
-    # Database Configuration
-    # For Neon serverless PostgreSQL, use the POOLED connection string for better
-    # performance in serverless environments. The pooler reduces cold start latency.
-    #
-    # Direct connection (slower cold starts):
-    #   postgresql+psycopg://user:pass@ep-xxx.region.aws.neon.tech/dbname
-    #
-    # Pooled connection (recommended for Vercel/serverless):
-    #   postgresql+psycopg://user:pass@ep-xxx-pooler.region.aws.neon.tech/dbname?sslmode=require
-    #
-    # Note the "-pooler" suffix in the hostname for the pooled connection.
-    # Set via DATABASE_URL in .env (never commit real credentials here).
+    # Postgres on the OCI server. Set DATABASE_URL in the environment.
     database_url: str = ""
     secret_key: str = "change-this-secret"
     access_token_expire_minutes: int = 15  # Short-lived access tokens
